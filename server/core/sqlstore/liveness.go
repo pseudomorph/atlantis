@@ -50,6 +50,9 @@ func (s *Store) TrackClaim(owner string) func() {
 // RefreshClaimHeartbeats refreshes only active claims with live work in this
 // process. A sweep or recovery can change a claim without it being revived.
 func (s *Store) RefreshClaimHeartbeats() (int64, error) {
+	if err := s.checkServerLock(); err != nil {
+		return 0, err
+	}
 	s.claimMu.Lock()
 	owners := slices.Collect(maps.Keys(s.liveClaims))
 	s.claimMu.Unlock()
