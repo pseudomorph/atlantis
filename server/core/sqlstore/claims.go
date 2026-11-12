@@ -191,6 +191,9 @@ func recordPullClosure(tx *gorm.DB, pullID string) error {
 	}).Error; err != nil {
 		return err
 	}
+	if err := anchorClosedLogs(tx, pullID); err != nil {
+		return err
+	}
 	return tx.Where("pull_id = ?", pullID).Delete(&pendingPlan{}).Error
 }
 
@@ -291,6 +294,9 @@ func (s *Store) MarkClosedClean(p models.PullRequest) error {
 			if err != nil {
 				return err
 			}
+			if err := anchorClosedLogs(tx, closed.ID); err != nil {
+				return err
+			}
 			result := tx.Model(&pull{}).Where("id = ? AND closed = ? AND closure_generation = ?", closed.ID, true, p.ClosureGeneration).Update("cleanup_complete", true)
 			if result.Error != nil {
 				return result.Error
@@ -316,7 +322,16 @@ func (s *Store) MarkClosedClean(p models.PullRequest) error {
 // MarkPreviousExecutionsUncertain blocks work left by the prior server.
 // The SQLite process lock proves the server exited, not that Terraform children stopped.
 func (s *Store) MarkPreviousExecutionsUncertain() error {
-	return s.db.Model(&executionClaim{}).Where("state = ?", "active").Update("state", "uncertain").Error
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&executionClaim{}).Where("state = ?", "active").Update("state", "uncertain").Error; err != nil {
+			return err
+		}
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&logStream{}).Where("sealed_at IS NULL").Updates(map[string]any{"sealed_at": now, "interrupted": true}).Error
+	})
 }
 
 // ClaimCleanup serializes destructive cleanup with other cleaners and commands.
@@ -370,4 +385,10 @@ func (s *Store) CheckExecutionStopped(p models.PullRequest) error {
 		}
 		return nil
 	})
+}
+
+// Each log's retention clock belongs to the closure after its job, not to a later
+// reopen/close cycle of the same PR. Final cleanup also anchors late log chunks.
+func anchorClosedLogs(tx *gorm.DB, pullID string) error {
+	return anchorLogRetention(tx, pullID)
 }
