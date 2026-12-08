@@ -211,6 +211,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	var supportedVCSHosts []models.VCSHostType
 	var githubClient github.IGithubClient
+	var rawGithubClient *github.Client
 	var githubAppEnabled bool
 	var githubConfig github.Config
 	var githubCredentials github.Credentials
@@ -297,7 +298,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		}
 
 		var err error
-		rawGithubClient, err := github.New(userConfig.GithubHostname, githubCredentials, githubConfig, userConfig.MaxCommentsPerCommand, logger)
+		rawGithubClient, err = github.New(userConfig.GithubHostname, githubCredentials, githubConfig, userConfig.MaxCommentsPerCommand, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -739,6 +740,13 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	if storage.Execution != nil {
 		storage.Execution.Drainer = drainer
 		storage.Execution.WorkingDir = workingDir
+		// Project discovery happens after setup starts, so respect status silencing
+		// by omitting the early lifecycle status for the affected commands.
+		if rawGithubClient != nil && !userConfig.SilenceVCSStatusNoProjects {
+			storage.Execution.UpdateStatus = rawGithubClient.UpdateExecutionStatus
+			storage.Execution.StatusName = userConfig.VCSStatusName
+			storage.Execution.SilencePlanStatus = userConfig.SilenceVCSStatusNoPlans
+		}
 	}
 	statusController := &controllers.StatusController{
 		Logger:          logger,

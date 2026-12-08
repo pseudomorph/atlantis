@@ -5,6 +5,7 @@ package db
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/runatlantis/atlantis/server/events/models"
 )
@@ -26,6 +27,31 @@ type ExecutionStore interface {
 	RequestReopen(models.PullRequest) error
 	PullIdle(models.PullRequest) (bool, error)
 	MarkClosedClean(models.PullRequest) error
+}
+
+// ExecutionClaimConflict reports why a new command cannot take ownership.
+type ExecutionClaimConflict struct {
+	Command   string
+	Phase     models.ExecutionPhase
+	Uncertain bool
+}
+
+func (e ExecutionClaimConflict) Error() string {
+	if e.Uncertain {
+		return "the previous execution's outcome is uncertain. Verify Terraform and workflow processes have stopped, then run atlantis unlock --confirm-stopped before retrying."
+	}
+	if e.Phase == models.ExecutionPRClose {
+		return "pull request close cleanup is in progress. Retry after it finishes."
+	}
+	if e.Command == "" {
+		return "another Atlantis execution is in progress. Retry after it finishes."
+	}
+	return fmt.Sprintf("atlantis %s is %s. Retry after it finishes.", e.Command, e.Phase.Activity())
+}
+
+// ExecutionPhaseStore updates the activity of an existing execution claim.
+type ExecutionPhaseStore interface {
+	SetClaimPhase(models.PullRequest, models.ExecutionPhase) error
 }
 
 type JobReader interface {

@@ -121,7 +121,7 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		var running job
 		Ok(t, s.db.Where("id = ?", staleJob.ID).Take(&running).Error)
 		Equals(t, "running", running.State)
-		ErrContains(t, "already owned or uncertain", s.AcquireClaim(stale, uuid.NewString()))
+		ErrContains(t, "outcome is uncertain", s.AcquireClaim(stale, uuid.NewString()))
 		Ok(t, s.ClosePull(stale))
 		_, claimedCleanup, err := s.ClaimCleanup(stale, "cleanup")
 		ErrContains(t, "cleanup deferred", err)

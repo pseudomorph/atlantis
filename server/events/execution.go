@@ -26,21 +26,30 @@ type ExecutionCoordinator struct {
 	// ownership up. Any server may run the next command for the pull, and
 	// nothing it reads can be left over from an earlier command.
 	WorkingDir WorkingDir
+	// UpdateStatus publishes the checkout lifecycle for GitHub pull requests.
+	UpdateStatus      func(logging.SimpleLogging, models.Repo, models.PullRequest, models.CommitStatus, string, string, string) error
+	StatusName        string
+	SilencePlanStatus bool
 	// NewAPIPullNumber supplies replacement candidates after an identity collision.
 	NewAPIPullNumber func() int
 }
 
 // Acquire owns the whole command, including hooks, policy, publication and cleanup.
 func (s *ExecutionCoordinator) Acquire(ctx *command.Context) (func(), error) {
-	return s.acquire(ctx, false, false)
+	return s.acquire(ctx, "", false, false)
+}
+
+// AcquireCommand records the command name when taking execution ownership.
+func (s *ExecutionCoordinator) AcquireCommand(ctx *command.Context, name command.Name) (func(), error) {
+	return s.acquire(ctx, name.String(), false, false)
 }
 
 // AcquireUnlock gives reconciliation its own admission path, including closed PRs.
 func (s *ExecutionCoordinator) AcquireUnlock(ctx *command.Context, confirmedStopped bool) (func(), error) {
-	return s.acquire(ctx, true, confirmedStopped)
+	return s.acquire(ctx, command.Unlock.String(), true, confirmedStopped)
 }
 
-func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedStopped bool) (func(), error) {
+func (s *ExecutionCoordinator) acquire(ctx *command.Context, name string, unlock, confirmedStopped bool) (func(), error) {
 	if ctx.Pull.ExecutionOwner() != "" {
 		if err := s.Store.CheckClaim(ctx.Pull); err != nil {
 			return nil, err
@@ -55,7 +64,7 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		}
 		finishDrain = s.Drainer.OpDone
 	}
-	handle := &models.Execution{Owner: uuid.NewString()}
+	handle := &models.Execution{Owner: uuid.NewString(), Command: name}
 	ctx.Pull.Execution = handle
 	ctx.Pull.BaseRepo.Execution = handle
 	var claimErr error
@@ -92,7 +101,38 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		return nil, claimErr
 	}
 	pull := ctx.Pull
+	publish := func(status models.CommitStatus, description string) {
+		if s.UpdateStatus == nil || name == "" || ctx.SuppressVCSStatus || (s.SilencePlanStatus && name == command.Plan.String()) ||
+			pull.Num <= 0 || pull.HeadCommit == "" || pull.State != models.OpenPullState || pull.BaseRepo.VCSHost.Type != models.Github {
+			return
+		}
+		if err := s.Store.CheckClaim(pull); err != nil {
+			ctx.Log.Warn("checking ownership before updating execution commit status: %v", err)
+			return
+		}
+		if err := s.UpdateStatus(ctx.Log, pull.BaseRepo, pull, status, truncateContext(s.StatusName+"/execution"), "atlantis "+name+" "+description, ""); err != nil {
+			ctx.Log.Warn("updating execution commit status: %v", err)
+		}
+	}
+
+	phase := models.ExecutionSetup
+	publish(models.PendingCommitStatus, "is "+phase.Activity())
+	handle.SetPhase = func(next models.ExecutionPhase) {
+		if next == phase {
+			return
+		}
+		if store, ok := s.Store.(db.ExecutionPhaseStore); ok {
+			if err := store.SetClaimPhase(pull, next); err != nil {
+				ctx.Log.Warn("recording execution phase %s: %v", next, err)
+				return
+			}
+		}
+		phase = next
+		publish(models.PendingCommitStatus, "is "+next.Activity())
+	}
+
 	if err := s.removeCheckout(ctx.Log, pull); err != nil {
+		publish(models.FailedCommitStatus, "could not remove its previous checkout")
 		if releaseErr := s.Store.ReleaseClaim(pull); releaseErr != nil {
 			ctx.Log.Err("releasing execution claim: %v", releaseErr)
 		}
@@ -103,11 +143,17 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 	}
 	handle.Release = func() {
 		defer finishDrain()
+		handle.SetPhase(models.ExecutionCleanup)
 		if err := s.removeCheckout(ctx.Log, pull); err != nil {
 			ctx.Log.Err("removing checkout: %v", err)
+			publish(models.FailedCommitStatus, "could not clean up its checkout")
+		} else {
+			// Publish while owned so a later command cannot have its status overwritten.
+			publish(models.SuccessCommitStatus, "finished checkout cleanup")
 		}
 		if err := s.Store.ReleaseClaim(pull); err != nil {
 			ctx.Log.Err("releasing execution claim: %v", err)
+			publish(models.FailedCommitStatus, "could not release execution ownership")
 			if markErr := s.Store.MarkUncertain(pull); markErr != nil {
 				ctx.Log.Err("recording uncertain execution: %v", markErr)
 			}

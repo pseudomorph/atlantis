@@ -183,9 +183,17 @@ stop startup.
   Delivery IDs are kept for 7 days.
 - A pull request's commands can run on different servers. One execution claim
   per pull request decides which server runs; a command sent to another server
-  meanwhile is refused with a comment. A server that runs apply on a plan made
-  elsewhere restores the plan from artifact storage. `atlantis cancel`, PR
-  closure, unlock, and job log pages work from any server.
+  meanwhile is refused with a comment that identifies the active command and
+  whether it is preparing workspaces, running, or cleaning up. Retry once the
+  active command finishes. A claim with an expired heartbeat requires
+  stopped-work reconciliation. A server that applies a plan made elsewhere
+  restores it from artifact storage. `atlantis cancel`, PR closure, unlock, and
+  job log pages work from any server.
+- GitHub shows checkout setup, execution, and teardown on the informational
+  `atlantis/execution` commit status (the prefix follows `--vcs-status-name`).
+  Keep it optional in branch protection. The plan and apply statuses report
+  the Terraform results. Commands covered by VCS status silencing omit this
+  early status because project discovery happens during setup.
 - Each maintenance pass (closure verification, deferred cleanup, and log
   archiving with retention) runs on one server at a time under a PostgreSQL
   advisory lock.

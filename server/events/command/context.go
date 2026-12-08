@@ -109,3 +109,10 @@ type Context struct {
 	// pre-workflow hooks may have generated or updated atlantis.yaml.
 	PreferLocalRepoCfgForTargetedIgnore bool
 }
+
+// MarkExecutionRunning records that command setup finished.
+func (c *Context) MarkExecutionRunning() {
+	if execution := c.Pull.Execution; execution != nil && execution.SetPhase != nil {
+		execution.SetPhase(models.ExecutionRunning)
+	}
+}

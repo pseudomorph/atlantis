@@ -96,19 +96,33 @@ func TestDurableStorageInstancesCompeteForPull(t *testing.T) {
 
 	// Server B starts while server A runs a command, and leaves A's claim alone.
 	repliesBefore := len(a.replies())
+	a.storage.Execution.StatusName = "atlantis"
+	a.storage.Execution.UpdateStatus = a.vcs.UpdateStatus
 	release, wait := a.holdInHook(t, "atlantis plan")
+	a.vcs.VerifyWasCalled(Once()).UpdateStatus(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](),
+		Eq(models.PendingCommitStatus), Eq("atlantis/execution"), Eq("atlantis plan is preparing its workspaces"), Eq(""))
 	b := startDurableServer(t, repoDir, headSHA, &durableE2E{DSN: dsn})
 	expired, err := b.storage.Store.ExpireClaims()
 	Ok(t, err)
 	Equals(t, 0, expired)
 	jobsBefore := b.jobCount(t)
 	b.comment(t, "atlantis apply")
-	lastReplyContains(t, b, "already owned")
+	lastReplyContains(t, b, "atlantis plan is preparing its workspaces. Retry after it finishes.")
 	b.comment(t, "atlantis plan")
-	lastReplyContains(t, b, "already owned")
+	lastReplyContains(t, b, "atlantis plan is preparing its workspaces. Retry after it finishes.")
 	Equals(t, jobsBefore, b.jobCount(t))
 	release()
 	wait()
+	_, _, _, statuses, _, descriptions, _ := a.vcs.VerifyWasCalled(Times(4)).UpdateStatus(
+		Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](),
+		Any[models.CommitStatus](), Eq("atlantis/execution"), Any[string](), Eq("")).GetAllCapturedArguments()
+	Equals(t, []models.CommitStatus{
+		models.PendingCommitStatus, models.PendingCommitStatus, models.PendingCommitStatus, models.SuccessCommitStatus,
+	}, statuses)
+	Equals(t, []string{
+		"atlantis plan is preparing its workspaces", "atlantis plan is running",
+		"atlantis plan is cleaning up its checkout", "atlantis plan finished checkout cleanup",
+	}, descriptions)
 	Equals(t, repliesBefore+1, len(a.replies()))
 	lastReplyContains(t, a, "Plan: 3 to add")
 
@@ -188,7 +202,7 @@ func TestDurableStorageCancelFromOtherInstance(t *testing.T) {
 	Ok(t, err)
 	Assert(t, !idle, "cancel released the other server's claim")
 	b.comment(t, "atlantis plan")
-	lastReplyContains(t, b, "already owned")
+	lastReplyContains(t, b, "atlantis plan is preparing its workspaces. Retry after it finishes.")
 	release()
 	wait()
 	Equals(t, jobsBefore, a.jobCount(t))

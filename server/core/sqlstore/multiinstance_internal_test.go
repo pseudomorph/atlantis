@@ -4,11 +4,14 @@
 package sqlstore
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/runatlantis/atlantis/server/core/db"
+	"github.com/runatlantis/atlantis/server/events/models"
 	. "github.com/runatlantis/atlantis/testing"
 )
 
@@ -19,7 +22,10 @@ import (
 func TestServersSharePostgresSchema(t *testing.T) {
 	d := PostgresDatabase(t)
 	first := d.Store(t)
-	p := claimed(t, first, claimPull())
+	p := claimPull()
+	p.Execution = &models.Execution{Owner: uuid.NewString(), Command: "apply"}
+	p.BaseRepo.Execution = p.Execution
+	Ok(t, first.AcquireClaim(p, p.ExecutionOwner()))
 	j := claimJob(p, uuid.NewString())
 	Ok(t, first.StartJob(j))
 
@@ -31,12 +37,29 @@ func TestServersSharePostgresSchema(t *testing.T) {
 	Equals(t, 0, expired)
 	Equals(t, "active", storedClaim(t, second, p.ExecutionOwner()).State)
 	Ok(t, first.CheckClaim(p))
-	ErrContains(t, "already owned", second.AcquireClaim(p, "contender"))
-	ErrContains(t, "execution is active", second.AcquireUnlockClaim(p, "recovery", "operator", true))
+	expectConflict := func(phase models.ExecutionPhase, uncertain bool) {
+		t.Helper()
+		var conflict db.ExecutionClaimConflict
+		err := second.AcquireClaim(p, "contender")
+		Assert(t, errors.As(err, &conflict), "expected typed claim conflict, got %v", err)
+		Equals(t, db.ExecutionClaimConflict{Command: "apply", Phase: phase, Uncertain: uncertain}, conflict)
+	}
+	expectConflict(models.ExecutionSetup, false)
+	Ok(t, first.SetClaimPhase(p, models.ExecutionRunning))
+	expectConflict(models.ExecutionRunning, false)
+	stale := p
+	stale.Execution = &models.Execution{Owner: "not-the-owner"}
+	Assert(t, errors.Is(first.SetClaimPhase(stale, models.ExecutionCleanup), db.ErrExecutionClaimLost), "non-owner updated phase")
+	expectConflict(models.ExecutionRunning, false)
+	Ok(t, first.SetClaimPhase(p, models.ExecutionCleanup))
+	expectConflict(models.ExecutionCleanup, false)
+	ErrContains(t, "atlantis apply is cleaning up its checkout", second.AcquireUnlockClaim(p, "recovery", "operator", true))
 
 	// The first server stops refreshing its heartbeat.
 	old := databaseTime(time.Now().Add(-first.claimExpiry - time.Minute))
 	Ok(t, second.db.Model(&executionClaim{}).Where("owner = ?", p.ExecutionOwner()).Update("heartbeat_at", old).Error)
+	expectConflict(models.ExecutionCleanup, true)
+	Equals(t, "active", storedClaim(t, second, p.ExecutionOwner()).State)
 	expired, err = second.ExpireClaims()
 	Ok(t, err)
 	Equals(t, 1, expired)
@@ -46,10 +69,13 @@ func TestServersSharePostgresSchema(t *testing.T) {
 	Equals(t, int64(0), refreshed)
 	Equals(t, "uncertain", storedClaim(t, second, p.ExecutionOwner()).State)
 	Assert(t, first.FinishJob(j.ID, "succeeded", "") != nil, "owner of an expired claim published completion")
-	ErrContains(t, "already owned", second.AcquireClaim(p, "contender"))
+	expectConflict(models.ExecutionCleanup, true)
 
 	ErrContains(t, "--confirm-stopped", second.AcquireUnlockClaim(p, "recovery", "operator", false))
 	Ok(t, second.AcquireUnlockClaim(p, "recovery", "operator", true))
+	recovery := storedClaim(t, second, "recovery")
+	Equals(t, "unlock", recovery.CommandName)
+	Equals(t, models.ExecutionSetup, recovery.Phase)
 	var audit struct{ PreviousServerInstanceID, RecoveryServerInstanceID string }
 	Ok(t, second.db.Table("execution_recoveries").Take(&audit).Error)
 	Equals(t, first.InstanceID(), audit.PreviousServerInstanceID)

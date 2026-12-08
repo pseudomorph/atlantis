@@ -1047,6 +1047,17 @@ func (g *Client) GetPullRequest(logger logging.SimpleLogging, repo models.Repo, 
 // UpdateStatus updates the status badge on the pull request.
 // See https://github.com/blog/1227-commit-status-api.
 func (g *Client) UpdateStatus(logger logging.SimpleLogging, repo models.Repo, pull models.PullRequest, state models.CommitStatus, src string, description string, url string) error {
+	return g.updateStatus(g.ctx, logger, repo, pull, state, src, description, url)
+}
+
+// UpdateExecutionStatus bounds the time a lifecycle status can hold up the claim.
+func (g *Client) UpdateExecutionStatus(logger logging.SimpleLogging, repo models.Repo, pull models.PullRequest, state models.CommitStatus, src string, description string, url string) error {
+	ctx, cancel := context.WithTimeout(g.ctx, 5*time.Second)
+	defer cancel()
+	return g.updateStatus(ctx, logger, repo, pull, state, src, description, url)
+}
+
+func (g *Client) updateStatus(ctx context.Context, logger logging.SimpleLogging, repo models.Repo, pull models.PullRequest, state models.CommitStatus, src string, description string, url string) error {
 	ghState := "error"
 	switch state {
 	case models.PendingCommitStatus:
@@ -1065,7 +1076,7 @@ func (g *Client) UpdateStatus(logger logging.SimpleLogging, repo models.Repo, pu
 		Context:     new(src),
 		TargetURL:   &url,
 	}
-	_, resp, err := g.client.Repositories.CreateStatus(g.ctx, repo.Owner, repo.Name, pull.HeadCommit, status)
+	_, resp, err := g.client.Repositories.CreateStatus(ctx, repo.Owner, repo.Name, pull.HeadCommit, status)
 	if resp != nil {
 		logger.Debug("POST /repos/%v/%v/statuses/%s returned: %v", repo.Owner, repo.Name, pull.HeadCommit, resp.StatusCode)
 	}

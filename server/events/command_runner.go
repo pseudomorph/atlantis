@@ -211,7 +211,7 @@ func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo
 	}
 
 	if c.Execution != nil {
-		release, err := c.Execution.Acquire(ctx)
+		release, err := c.Execution.AcquireCommand(ctx, command.Autoplan)
 		if err != nil {
 			c.reportAutoplanRejection(ctx, err)
 			return
@@ -561,7 +561,7 @@ func (c *DefaultCommandRunner) RunCommentCommand(baseRepo models.Repo, maybeHead
 		}
 	}
 	if c.Execution != nil && cmd.Name != command.Cancel && cmd.Name != command.Unlock {
-		release, err := c.Execution.Acquire(ctx)
+		release, err := c.Execution.AcquireCommand(ctx, cmd.Name)
 		if err != nil {
 			ctx.Log.Err("acquiring durable execution: %v", err)
 			if commentErr := c.VCSClient.CreateComment(ctx.Log, baseRepo, pullNum, fmt.Sprintf("Atlantis could not start this command: %s", err), cmd.Name.String()); commentErr != nil {
@@ -615,6 +615,9 @@ func (c *DefaultCommandRunner) RunCommentCommand(baseRepo models.Repo, maybeHead
 		ctx.Log.Err("'fail-on-pre-workflow-hook-error' not set so running %s command.", cmd.Name.String())
 	}
 
+	if cmd.Name != command.Plan && cmd.Name != command.Apply {
+		ctx.MarkExecutionRunning()
+	}
 	cmdRunner.Run(ctx, cmd)
 	if ctx.CommandSkipped {
 		return
