@@ -1392,11 +1392,15 @@ func (p *ProjectOutputWrapper) PublishDeferredPlanStatuses(projectCmds []command
 			if ctx.CommandName != command.Plan || ctx.RepoRelDir != res.RepoRelDir || ctx.Workspace != res.Workspace || ctx.ProjectName != res.ProjectName || ctx.SuppressVCSStatus {
 				continue
 			}
+			projectStatus := status
 			output := res.ProjectCommandOutput
 			if result.Error != nil {
 				output = command.ProjectCommandOutput{Error: result.Error}
+			} else if res.PlanDiscarded {
+				projectStatus = models.FailedCommitStatus
+				output = command.ProjectCommandOutput{Failure: "Plan discarded because another selected project failed"}
 			}
-			if err := p.JobURLSetter.SetJobURLWithStatus(ctx, command.Plan, status, &output); err != nil {
+			if err := p.JobURLSetter.SetJobURLWithStatus(ctx, command.Plan, projectStatus, &output); err != nil {
 				ctx.Log.Err("updating project PR status: %s", err)
 			}
 			break

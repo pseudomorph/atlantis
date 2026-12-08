@@ -504,7 +504,7 @@ func TestRestoredInitPreservesProviderSelections(t *testing.T) {
 			lock := filepath.Join(path, ".terraform.lock.hcl")
 			Ok(t, os.WriteFile(lock, []byte("recorded provider selections"), 0600))
 			executor := &restoredInitExecutor{}
-			runner := &runtime.InitStepRunner{TerraformExecutor: executor, DefaultTFDistribution: tf.NewDistribution(tc.tool), DefaultTFVersion: version.Must(version.NewVersion(tc.version))}
+			runner := &runtime.InitStepRunner{TerraformExecutor: executor, DefaultTFDistribution: tf.NewDistribution(tc.tool, "", tf.APIAuth{}), DefaultTFVersion: version.Must(version.NewVersion(tc.version))}
 			ctx := command.ProjectContext{Log: logging.NewNoopLogger(t), RestoredDataDirectory: ".terraform", RestoredLockHash: fmt.Sprintf("%x", sha256.Sum256([]byte("recorded provider selections"))), Workspace: "default"}
 			_, err = runner.Run(ctx, nil, path, nil)
 			Ok(t, err)

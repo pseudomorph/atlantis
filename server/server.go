@@ -986,6 +986,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		pullReqStatusFetcher,
 		userConfig.PendingApplyStatus,
 	)
+	planCommandRunner.PlanStore = planStore
 
 	applyCommandRunner := events.NewApplyCommandRunner(
 		vcsClient,

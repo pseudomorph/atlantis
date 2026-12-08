@@ -1606,6 +1606,9 @@ func validatePullStatusHasPlanFiles(pullStatus *models.PullStatus, planKeys map[
 }
 
 func findProjectInPullStatus(pullStatus *models.PullStatus, workspace, repoRelDir, projectName string) *models.ProjectStatus {
+	if pullStatus == nil {
+		return nil
+	}
 	cleanDir := filepath.Clean(repoRelDir)
 	for i := range pullStatus.Projects {
 		proj := &pullStatus.Projects[i]
