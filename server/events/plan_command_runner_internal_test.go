@@ -4,11 +4,15 @@
 package events
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/locking"
+	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
@@ -404,4 +408,41 @@ func equalStringSlices(a, b []string) bool {
 
 func equalUnlockIfOwnedByPullCalls(calls []unlockIfOwnedByPullCall, expected []unlockIfOwnedByPullCall) bool {
 	return slices.Equal(calls, expected)
+}
+
+func TestPlanCommandRunner_DiscardTargetedPlansPreservesUnselected(t *testing.T) {
+	repo := models.Repo{FullName: "owner/repo"}
+	pull := models.PullRequest{BaseRepo: repo, Num: 1}
+	pullDir := t.TempDir()
+	selected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "default", ProjectName: "app"}
+	unselected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "staging", ProjectName: "app"}
+	plans := pendingPlansForProjectCmds(pullDir, []command.ProjectContext{selected, unselected})
+	selectedPath := filepath.Join(pullDir, runtime.GetPlanFilename(selected.Workspace, selected.ProjectName))
+	unselectedPath := filepath.Join(pullDir, runtime.GetPlanFilename(unselected.Workspace, unselected.ProjectName))
+	for _, path := range []string{selectedPath, unselectedPath} {
+		if err := os.WriteFile(path, []byte("test plan"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := &PlanCommandRunner{
+		workingDir:        &planCleanupWorkingDir{pullDir: pullDir},
+		workingDirLocker:  NewDefaultWorkingDirLocker(),
+		pendingPlanFinder: &recordingPendingPlanFinder{plans: plans},
+	}
+	ctx := &command.Context{Log: logging.NewNoopLogger(t), Pull: pull}
+	result := command.Result{ProjectResults: []command.ProjectResult{{
+		Command: command.Plan, RepoRelDir: ".", Workspace: selected.Workspace, ProjectName: selected.ProjectName,
+		ProjectCommandOutput: command.ProjectCommandOutput{PlanSuccess: &models.PlanSuccess{PlanHash: "selected-hash"}},
+	}}}
+	runner.discardTargetedPlans(ctx, []command.ProjectContext{selected}, &result)
+	if _, err := os.Stat(selectedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("selected plan should be gone, got %v", err)
+	}
+	if _, err := os.Stat(unselectedPath); err != nil {
+		t.Fatalf("unselected plan should remain: %v", err)
+	}
+	project := result.ProjectResults[0]
+	if !result.PlansDeleted || project.PlanStatus() != models.DiscardedPlanStatus || project.PlanHashAfterMerge("old") != "" {
+		t.Fatalf("expected a discarded project with no saved hash, got %#v", project)
+	}
 }
