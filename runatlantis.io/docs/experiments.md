@@ -175,9 +175,12 @@ stop startup.
   redelivered webhook can run again after the previous command finishes.
 - A pull request's commands can run on different servers. One execution claim
   per pull request decides which server runs; a command sent to another server
-  meanwhile is refused with a comment. A server that runs apply on a plan made
-  elsewhere restores the plan from artifact storage. `atlantis cancel`, PR
-  closure, unlock, and job log pages work from any server.
+  meanwhile is refused with a comment that identifies the active command and
+  whether it is preparing workspaces, running, or cleaning up. Retry once the
+  active command finishes. A claim with an expired heartbeat requires
+  stopped-work reconciliation. A server that applies a plan made elsewhere
+  restores it from artifact storage. `atlantis cancel`, PR closure, unlock, and
+  job log pages work from any server.
 - Each maintenance pass (closure verification, deferred cleanup, and log
   archiving with retention) runs on one server at a time under a PostgreSQL
   advisory lock.

@@ -316,3 +316,26 @@ func TestUpgradeFromJobLogs(t *testing.T) {
 		Equals(t, s.InstanceID(), storedClaim(t, s, "recovery").ServerInstanceID)
 	})
 }
+
+func TestUpgradeFromClaimLiveness(t *testing.T) {
+	ForEachDatabase(t, func(t *testing.T, d TestDatabase) {
+		p := upgradePull()
+		startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+		databaseAt(t, d, 5, func(db *gorm.DB) {
+			writeLocksAndStatus(t, db, p, startedAt)
+			writeJobsAndClaims(t, db, startedAt)
+		})
+
+		s, err := d.Open()
+		Ok(t, err)
+		defer s.Close()
+		p.Execution = &models.Execution{Owner: "new-owner", Command: "plan"}
+		Ok(t, s.AcquireClaim(p, "new-owner"))
+		claim := storedClaim(t, s, "new-owner")
+		Equals(t, "plan", claim.CommandName)
+		Equals(t, models.ExecutionSetup, claim.Phase)
+		old, err := s.Job("old-plan")
+		Ok(t, err)
+		Equals(t, "succeeded", old.State)
+	})
+}

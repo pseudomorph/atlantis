@@ -59,11 +59,12 @@ func (l *DefaultDeleteLockCommand) DeleteLock(logger logging.SimpleLogging, id s
 			return nil, fmt.Errorf("API invocation reservations require authenticated POST /api/jobs/%s/unlock with a stopped-work attestation", id)
 		}
 		ctx := &command.Context{Pull: existing.Pull, Log: logger}
-		release, e := l.Execution.Acquire(ctx)
+		release, e := l.Execution.AcquireCommand(ctx, command.Unlock)
 		if e != nil {
 			return nil, e
 		}
 		defer release()
+		ctx.MarkExecutionRunning()
 		lock, err = l.Locker.UnlockOwned(id, ctx.Pull)
 	} else {
 		lock, err = l.Locker.Unlock(id)
