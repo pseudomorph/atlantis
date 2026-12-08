@@ -1658,6 +1658,7 @@ func setupE2E(t *testing.T, repoDir string, opt setupOption) (events_controllers
 		e2ePullReqStatusFetcher,
 		false,
 	)
+	planCommandRunner.PlanStore = planStore
 
 	applyCommandRunner := events.NewApplyCommandRunner(
 		e2eVCSClient,

@@ -12,6 +12,7 @@ import (
 
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/locking"
+	"github.com/runatlantis/atlantis/server/core/planstore"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
@@ -78,6 +79,7 @@ func NewPlanCommandRunner(
 
 type PlanCommandRunner struct {
 	vcsClient vcs.Client
+	PlanStore runtime.PlanStore
 	// SilenceNoProjects is whether Atlantis should respond to PRs if no projects
 	// are found
 	SilenceNoProjects bool
@@ -245,6 +247,7 @@ func (p *PlanCommandRunner) run(ctx *command.Context, cmd *CommentCommand) {
 	}
 
 	if err != nil {
+		ctx.CommandHasErrors = true
 		if statusErr := p.commitStatusUpdater.UpdateCombined(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull, models.FailedCommitStatus, command.Plan); statusErr != nil {
 			ctx.Log.Warn("unable to update commit status: %s", statusErr)
 		}
@@ -328,11 +331,15 @@ func (p *PlanCommandRunner) run(ctx *command.Context, cmd *CommentCommand) {
 	ctx.CommandHasErrors = result.HasErrors()
 
 	if p.autoMerger.automergeEnabled(projectCmds) && result.HasErrors() {
-		ctx.Log.Info("deleting plans because there were errors and automerge requires all plans succeed")
-		if err := p.deletePlansAndPlanLocks(ctx, projectCmds); err != nil {
-			ctx.Log.Err("deleting pending plans: %s", err)
+		if cmd.IsForSpecificProject() {
+			p.discardTargetedPlans(ctx, projectCmds, &result)
+		} else {
+			ctx.Log.Info("deleting plans because there were errors and automerge requires all plans succeed")
+			if err := p.deletePlansAndPlanLocks(ctx, projectCmds); err != nil {
+				ctx.Log.Err("deleting pending plans: %s", err)
+			}
+			result.PlansDeleted = true
 		}
-		result.PlansDeleted = true
 	}
 
 	var pullStatus models.PullStatus
@@ -357,8 +364,10 @@ func (p *PlanCommandRunner) run(ctx *command.Context, cmd *CommentCommand) {
 	// This step does not approve any policies that require approval.
 	if len(result.ProjectResults) > 0 &&
 		(!result.HasErrors() && !result.PlansDeleted) {
-		ctx.Log.Info("Running policy check for '%s'", cmd.CommandName())
-		p.policyCheckCommandRunner.Run(ctx, policyCheckCmds)
+		if len(policyCheckCmds) > 0 || !cmd.IsForSpecificProject() {
+			ctx.Log.Info("Running policy check for '%s'", cmd.CommandName())
+			p.policyCheckCommandRunner.Run(ctx, policyCheckCmds)
+		}
 	} else if len(projectCmds) == 0 && !cmd.IsForSpecificProject() {
 		// If there were no projects modified, we set successful commit statuses
 		// with 0/0 projects planned/policy_checked/applied successfully because some users require
@@ -480,14 +489,14 @@ func (p *PlanCommandRunner) updateCommitStatus(ctx *command.Context, pullStatus 
 
 // deletePlans deletes all plans generated in this ctx.
 func (p *PlanCommandRunner) deletePlans(ctx *command.Context) ([]PendingPlan, error) {
-	return p.deletePlansWithPostDelete(ctx, nil)
+	return p.deletePlansWithPostDelete(ctx, nil, nil)
 }
 
 func (p *PlanCommandRunner) deletePlansAndPendingPlanLocks(ctx *command.Context) ([]PendingPlan, error) {
-	return p.deletePlansWithPostDelete(ctx, p.deletePlanLocksForPendingPlans)
+	return p.deletePlansWithPostDelete(ctx, p.deletePlanLocksForPendingPlans, nil)
 }
 
-func (p *PlanCommandRunner) deletePlansWithPostDelete(ctx *command.Context, postDelete func(*command.Context, []PendingPlan) error) ([]PendingPlan, error) {
+func (p *PlanCommandRunner) deletePlansWithPostDelete(ctx *command.Context, postDelete func(*command.Context, []PendingPlan) error, keep func(PendingPlan) bool) ([]PendingPlan, error) {
 	pullDir, err := p.workingDir.GetPullDir(ctx.Pull.BaseRepo, ctx.Pull)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -498,6 +507,10 @@ func (p *PlanCommandRunner) deletePlansWithPostDelete(ctx *command.Context, post
 	plans, err := p.pendingPlanFinder.Find(pullDir)
 	if err != nil {
 		return nil, fmt.Errorf("finding pending plans: %w", err)
+	}
+
+	if keep != nil {
+		plans = slices.DeleteFunc(plans, func(plan PendingPlan) bool { return !keep(plan) })
 	}
 
 	var unlocks []func()
@@ -533,6 +546,37 @@ func (p *PlanCommandRunner) deletePlansAndPlanLocks(ctx *command.Context, projec
 		return err
 	}
 	return p.deletePlanLocks(ctx, projectCmds)
+}
+
+// discardTargetedPlans invalidates plans from this command without sweeping other projects.
+func (p *PlanCommandRunner) discardTargetedPlans(ctx *command.Context, projects []command.ProjectContext, result *command.Result) {
+	selected := make(map[applyPlanKey]struct{}, len(projects))
+	for _, project := range projects {
+		selected[newApplyPlanKey(project.Workspace, project.RepoRelDir, project.ProjectName)] = struct{}{}
+	}
+	if _, err := p.deletePlansWithPostDelete(ctx, nil, func(plan PendingPlan) bool {
+		_, ok := selected[newApplyPlanKey(plan.Workspace, plan.RepoRelDir, plan.ProjectName)]
+		return ok
+	}); err != nil {
+		ctx.Log.Err("deleting selected plans: %s", err)
+	}
+	if p.PlanStore != nil {
+		for target := range selected {
+			if err := planstore.DeletePlanForProjectInRepo(p.PlanStore, ctx.Pull.BaseRepo, ctx.Pull.Num, target.workspace, target.repoRelDir, target.projectName); err != nil {
+				ctx.Log.Err("deleting selected plan artifact: %s", err)
+			}
+		}
+	}
+	if err := p.deletePlanLocks(ctx, projects); err != nil {
+		ctx.Log.Err("deleting selected plan locks: %s", err)
+	}
+	for i := range result.ProjectResults {
+		project := &result.ProjectResults[i]
+		if project.PlanSuccess != nil && !project.PlanSuccess.NoChanges() {
+			project.PlanDiscarded = true
+		}
+	}
+	result.PlansDeleted = true
 }
 
 func (p *PlanCommandRunner) deletePlanLocks(ctx *command.Context, projectCmds []command.ProjectContext) error {

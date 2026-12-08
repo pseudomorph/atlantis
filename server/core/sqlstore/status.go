@@ -115,6 +115,15 @@ func (s *Store) UpdatePullWithResults(p models.PullRequest, results []command.Pr
 		if err != nil {
 			return err
 		}
+		for _, result := range results {
+			if !result.PlanDiscarded {
+				continue
+			}
+			target := models.NewProject(p.BaseRepo.FullName, result.RepoRelDir, result.ProjectName)
+			if err := tx.Where("pull_id = ? AND project_id IN (?)", row.ID, projectIDs(tx, p.BaseRepo, target, result.Workspace)).Delete(&pendingPlan{}).Error; err != nil {
+				return err
+			}
+		}
 		status := pullStatus{PullID: row.ID, Revision: p.HeadCommit, BaseBranch: p.BaseBranch}
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "pull_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "base_branch"})}).Create(&status).Error; err != nil {
 			return err
