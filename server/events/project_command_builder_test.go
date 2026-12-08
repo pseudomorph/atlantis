@@ -6422,6 +6422,18 @@ projects:
 		Equals(t, []string{"staging"}, workingDir.cloneCalls)
 	})
 
+	t.Run("legacy external store can restore after a hook creates the default checkout", func(t *testing.T) {
+		RegisterMockTestingT(t)
+		pullDir := t.TempDir()
+		seedDefault(t, pullDir)
+		workingDir := &fakeWorkingDir{MockWorkingDir: *mocks.NewMockWorkingDir(), pullDir: pullDir}
+		ctxs, err := build(t, workingDir, &mockExternalPlanStore{})
+		Ok(t, err)
+		Equals(t, 1, len(ctxs))
+		Equals(t, "staging", ctxs[0].Workspace)
+		Equals(t, []string{"staging"}, workingDir.cloneCalls)
+	})
+
 	t.Run("existing workspace is kept", func(t *testing.T) {
 		RegisterMockTestingT(t)
 		pullDir := t.TempDir()
