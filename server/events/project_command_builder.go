@@ -1744,8 +1744,19 @@ func (p *DefaultProjectCommandBuilder) cloneMissingWorkspaces(ctx *command.Conte
 }
 
 func (p *DefaultProjectCommandBuilder) setExpectedPlanHashes(ctx *command.Context, projCtxs []command.ProjectContext) error {
+	var checkedRestoreSupport, restoreSupported bool
 	for i := range projCtxs {
-		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, projCtxs[i].Workspace)
+		workspace := projCtxs[i].Workspace
+		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, workspace)
+		if p.PlanStore != nil && errors.Is(err, os.ErrNotExist) {
+			if !checkedRestoreSupport {
+				restoreSupported = !errors.Is(p.PlanStore.RestorePlans("", "", "", 0), runtime.ErrRestoreNotSupported)
+				checkedRestoreSupport = true
+			}
+			if restoreSupported {
+				repoDir, err = p.WorkingDir.Clone(ctx.Log, ctx.HeadRepo, ctx.Pull, workspace)
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("getting working directory for workspace %q: %w", projCtxs[i].Workspace, err)
 		}
