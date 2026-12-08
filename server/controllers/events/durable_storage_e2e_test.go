@@ -412,7 +412,7 @@ func TestDurableStorageCancelKeepsActiveOwnership(t *testing.T) {
 	Ok(t, err)
 	Assert(t, !idle, "cancel released active command ownership")
 	s.comment(t, "atlantis apply")
-	lastReplyContains(t, s, "already owned")
+	lastReplyContains(t, s, "atlantis plan is preparing its workspaces. Retry after it finishes.")
 	unblock.Do(func() { close(release) })
 	select {
 	case <-done:

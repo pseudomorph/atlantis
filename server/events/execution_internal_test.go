@@ -119,6 +119,7 @@ type checkoutRecorder struct {
 	present   bool
 	deleteErr error
 	deletes   int
+	onDelete  func()
 }
 
 func (c *checkoutRecorder) GetPullDir(models.Repo, models.PullRequest) (string, error) {
@@ -130,6 +131,9 @@ func (c *checkoutRecorder) GetPullDir(models.Repo, models.PullRequest) (string, 
 
 func (c *checkoutRecorder) Delete(logging.SimpleLogging, models.Repo, models.PullRequest) error {
 	c.deletes++
+	if c.onDelete != nil {
+		c.onDelete()
+	}
 	if c.deleteErr != nil {
 		return c.deleteErr
 	}
@@ -146,12 +150,18 @@ func TestCheckoutLivesForOneCommand(t *testing.T) {
 	pull := models.PullRequest{Num: 1, BaseRepo: models.Repo{FullName: "org/repo"}}
 
 	ctx := &command.Context{Pull: pull, Log: logging.NewNoopLogger(t)}
-	release, err := runner.Acquire(ctx)
+	release, err := runner.AcquireCommand(ctx, command.Apply)
 	Ok(t, err)
 	Equals(t, 1, checkouts.deletes)
 	Assert(t, !checkouts.present, "command started with an earlier checkout")
 	checkouts.present = true
+	checkouts.onDelete = func() {
+		contender := &command.Context{Pull: pull, Log: ctx.Log}
+		_, err := runner.AcquireCommand(contender, command.Plan)
+		ErrContains(t, "atlantis apply is cleaning up its checkout. Retry after it finishes.", err)
+	}
 	release()
+	checkouts.onDelete = nil
 	Equals(t, 2, checkouts.deletes)
 	Assert(t, !checkouts.present, "checkout outlived its command")
 

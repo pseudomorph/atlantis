@@ -32,15 +32,20 @@ type ExecutionCoordinator struct {
 
 // Acquire owns the whole command, including hooks, policy, publication and cleanup.
 func (s *ExecutionCoordinator) Acquire(ctx *command.Context) (func(), error) {
-	return s.acquire(ctx, false, false)
+	return s.acquire(ctx, "", false, false)
+}
+
+// AcquireCommand records the command name when taking execution ownership.
+func (s *ExecutionCoordinator) AcquireCommand(ctx *command.Context, name command.Name) (func(), error) {
+	return s.acquire(ctx, name.String(), false, false)
 }
 
 // AcquireUnlock gives reconciliation its own admission path, including closed PRs.
 func (s *ExecutionCoordinator) AcquireUnlock(ctx *command.Context, confirmedStopped bool) (func(), error) {
-	return s.acquire(ctx, true, confirmedStopped)
+	return s.acquire(ctx, command.Unlock.String(), true, confirmedStopped)
 }
 
-func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedStopped bool) (func(), error) {
+func (s *ExecutionCoordinator) acquire(ctx *command.Context, name string, unlock, confirmedStopped bool) (func(), error) {
 	if ctx.Pull.ExecutionOwner() != "" {
 		if err := s.Store.CheckClaim(ctx.Pull); err != nil {
 			return nil, err
@@ -55,7 +60,7 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		}
 		finishDrain = s.Drainer.OpDone
 	}
-	handle := &models.Execution{Owner: uuid.NewString()}
+	handle := &models.Execution{Owner: uuid.NewString(), Command: name}
 	ctx.Pull.Execution = handle
 	ctx.Pull.BaseRepo.Execution = handle
 	var claimErr error
@@ -93,6 +98,20 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 	}
 	pull := ctx.Pull
 	stopHeartbeat := trackClaim(s.Store, handle.Owner)
+	phase := models.ExecutionSetup
+	handle.SetPhase = func(next models.ExecutionPhase) {
+		if next == phase {
+			return
+		}
+		if store, ok := s.Store.(db.ExecutionPhaseStore); ok {
+			if err := store.SetClaimPhase(pull, next); err != nil {
+				ctx.Log.Warn("recording execution phase %s: %v", next, err)
+				return
+			}
+		}
+		phase = next
+	}
+
 	if err := s.removeCheckout(ctx.Log, pull); err != nil {
 		if releaseErr := s.Store.ReleaseClaim(pull); releaseErr != nil {
 			ctx.Log.Err("releasing execution claim: %v", releaseErr)
@@ -106,6 +125,7 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 	handle.Release = func() {
 		defer finishDrain()
 		defer stopHeartbeat()
+		handle.SetPhase(models.ExecutionCleanup)
 		if err := s.removeCheckout(ctx.Log, pull); err != nil {
 			ctx.Log.Err("removing checkout: %v", err)
 		}

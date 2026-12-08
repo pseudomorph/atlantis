@@ -24,7 +24,7 @@ func TestUnlockRecoveryRequiresStoppedAttestation(t *testing.T) {
 		acquired, _, err := s.TryLock(lock)
 		Ok(t, err)
 		Assert(t, acquired, "reservation missing")
-		ErrContains(t, "execution is active", s.AcquireUnlockClaim(p, "recovery", "operator", true))
+		ErrContains(t, "execution is in progress", s.AcquireUnlockClaim(p, "recovery", "operator", true))
 		Ok(t, s.MarkUncertain(p))
 		ErrContains(t, "--confirm-stopped", s.AcquireUnlockClaim(p, "recovery", "operator", false))
 		var old job
@@ -85,7 +85,7 @@ func TestAPIRecoveryAuditAndInterruptedRecoveryRetry(t *testing.T) {
 		Ok(t, s.StartJob(first))
 		Ok(t, s.StartJob(second))
 		_, err := s.AcquireAPIJobUnlock(first.ID, "r1", "api-token", true)
-		ErrContains(t, "active", err)
+		ErrContains(t, "execution is in progress", err)
 		var audits int64
 		Ok(t, s.db.Table("execution_recoveries").Count(&audits).Error)
 		Equals(t, int64(0), audits)

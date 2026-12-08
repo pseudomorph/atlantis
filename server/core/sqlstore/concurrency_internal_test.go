@@ -76,7 +76,7 @@ func TestConcurrentClaimsOnOnePull(t *testing.T) {
 			if err == nil {
 				winners++
 			} else {
-				ErrContains(t, "already owned or uncertain", err)
+				ErrContains(t, "execution is in progress", err)
 			}
 		}
 		Equals(t, 1, winners)

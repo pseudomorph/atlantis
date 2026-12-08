@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"gorm.io/gorm"
 )
@@ -79,7 +80,7 @@ func (s *Store) acquireRecovery(tx *gorm.DB, p models.PullRequest, pullID, owner
 	}
 	if !missing {
 		if existing.State != "uncertain" {
-			return fmt.Errorf("execution is active; wait for it to stop before unlocking")
+			return db.ExecutionClaimConflict{Command: existing.CommandName, Phase: existing.Phase}
 		}
 		if !confirmed || actor == "" {
 			return fmt.Errorf("execution is uncertain; independently verify that Terraform and workflow processes have stopped, then run atlantis unlock --confirm-stopped")
@@ -132,10 +133,11 @@ func (s *Store) acquireRecovery(tx *gorm.DB, p models.PullRequest, pullID, owner
 	}
 	if missing {
 		claim := s.newClaim(pullID, owner, now)
+		claim.CommandName, claim.Phase = "unlock", models.ExecutionSetup
 		return tx.Create(&claim).Error
 	}
 	result := tx.Model(&executionClaim{}).Where("pull_id = ? AND owner = ? AND state = ?", pullID, existing.Owner, "uncertain").
-		Updates(map[string]any{"owner": owner, "state": "active", "acquired_at": now, "server_instance_id": s.instance, "heartbeat_at": now})
+		Updates(map[string]any{"owner": owner, "state": "active", "acquired_at": now, "server_instance_id": s.instance, "heartbeat_at": now, "command_name": "unlock", "phase": models.ExecutionSetup})
 	if result.Error != nil {
 		return result.Error
 	}

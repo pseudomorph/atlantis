@@ -617,7 +617,7 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 		}
 	}
 	if a.Execution != nil && ctx.Pull.Execution == nil {
-		_, claimErr := a.Execution.Acquire(ctx)
+		_, claimErr := a.Execution.AcquireCommand(ctx, cmdName)
 		if claimErr != nil {
 			return claimErr
 		}
@@ -891,6 +891,7 @@ func (a *APIController) apiPlan(request *APIRequest, ctx *command.Context) (_ *c
 				return nil, err
 			}
 
+			ctx.MarkExecutionRunning()
 			res := events.RunOneProjectCmd(a.ProjectPlanCommandRunner.Plan, cmd)
 			projectResults = append(projectResults, res)
 
@@ -931,6 +932,7 @@ func (a *APIController) apiPlanParallel(ctx *command.Context, planCmds []command
 		}
 	}
 
+	ctx.MarkExecutionRunning()
 	ctx.Log.Info("running %d plans in parallel", len(planCmds))
 	result := events.RunProjectCmdsParallelInOrder(ctx.Log, planCmds, a.ProjectPlanCommandRunner.Plan, a.ParallelPoolSize)
 
@@ -1006,6 +1008,7 @@ func (a *APIController) apiApply(request *APIRequest, ctx *command.Context) (*co
 		return &command.Result{ProjectResults: []command.ProjectResult{}}, nil
 	}
 
+	ctx.MarkExecutionRunning()
 	// Update the combined apply commit status to pending
 	if !ctx.SuppressVCSStatus {
 		if err := a.CommitStatusUpdater.UpdateCombined(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull, models.PendingCommitStatus, command.Apply); err != nil {
