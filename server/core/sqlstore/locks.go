@@ -180,7 +180,32 @@ func (s *Store) UnlockInRepoIfOwnedByPull(repo models.Repo, p models.Project, wo
 }
 
 func (s *Store) UnlockByPullInRepo(repo models.Repo, number int) ([]models.ProjectLock, error) {
-	return s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Where("pull_id IN (?)", pullIDs(tx, repo, number)) }, true, repo.ExecutionOwner())
+	var released []models.ProjectLock
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		row, err := lockPull(tx, pullIDs(tx, repo, number))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p := models.PullRequest{BaseRepo: repo, Num: number, Execution: repo.Execution}
+		if err := s.guardRemoval(tx, p); err != nil {
+			return err
+		}
+		released, err = loadLocks(tx, tx.Where("pull_id = ?", row.ID))
+		if err != nil {
+			return err
+		}
+		if err := discardPullPlans(tx, row.ID); err != nil {
+			return err
+		}
+		return tx.Where("pull_id = ?", row.ID).Delete(&lock{}).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unlocking pull: %w", err)
+	}
+	return released, nil
 }
 
 // errRepositoryIdentityRequired rejects lock lookups by repository full name.
