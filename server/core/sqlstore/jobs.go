@@ -274,6 +274,17 @@ func (s *Store) InvalidatePlans(repo models.Repo, number int) error {
 	})
 }
 
+// discardPullPlans records the explicit discard even for projects that have
+// already lost their pending plan or no longer hold a project lock.
+func discardPullPlans(tx *gorm.DB, pullID string) error {
+	if err := tx.Model(&projectStatus{}).
+		Where("pull_id = ? AND status <> ?", pullID, models.AppliedPlanStatus).
+		Updates(map[string]any{"status": models.DiscardedPlanStatus, "plan_hash": "", "policies": nil}).Error; err != nil {
+		return err
+	}
+	return tx.Where("pull_id = ?", pullID).Delete(&pendingPlan{}).Error
+}
+
 // StartPlan changes the pending generation only after the runner acquires its execution locks.
 func (s *Store) StartPlan(id string) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
