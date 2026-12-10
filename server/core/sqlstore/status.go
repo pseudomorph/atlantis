@@ -69,6 +69,9 @@ func (s *Store) DeletePullStatus(p models.PullRequest) error {
 		if err := s.guardRemoval(tx, p); err != nil {
 			return err
 		}
+		if err := tx.Where("pull_id IN (?)", pullIDs(tx, p.BaseRepo, p.Num)).Delete(&pendingPlan{}).Error; err != nil {
+			return err
+		}
 		return tx.Where("pull_id IN (?)", pullIDs(tx, p.BaseRepo, p.Num)).Delete(&pullStatus{}).Error
 	})
 }
@@ -89,7 +92,11 @@ func (s *Store) UpdateProjectStatus(p models.PullRequest, workspace, directory s
 		if err != nil {
 			return err
 		}
-		return tx.Model(&projectStatus{}).Where("pull_id = ? AND project_id = ?", target.PullID, target.ProjectID).Update("status", status).Error
+		updates := map[string]any{"status": status}
+		if status == models.DiscardedPlanStatus || status == models.AppliedPlanStatus {
+			updates["plan_hash"] = ""
+		}
+		return tx.Model(&projectStatus{}).Where("pull_id = ? AND project_id = ?", target.PullID, target.ProjectID).Updates(updates).Error
 	})
 }
 
@@ -107,6 +114,15 @@ func (s *Store) UpdatePullWithResults(p models.PullRequest, results []command.Pr
 		row, err := savePull(tx, p)
 		if err != nil {
 			return err
+		}
+		for _, result := range results {
+			if !result.PlanDiscarded {
+				continue
+			}
+			target := models.NewProject(p.BaseRepo.FullName, result.RepoRelDir, result.ProjectName)
+			if err := tx.Where("pull_id = ? AND project_id IN (?)", row.ID, projectIDs(tx, p.BaseRepo, target, result.Workspace)).Delete(&pendingPlan{}).Error; err != nil {
+				return err
+			}
 		}
 		status := pullStatus{PullID: row.ID, Revision: p.HeadCommit, BaseBranch: p.BaseBranch}
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "pull_id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "base_branch"})}).Create(&status).Error; err != nil {
