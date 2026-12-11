@@ -67,8 +67,9 @@ func openPostgres(ctx context.Context, session *pgx.Conn, connString, dataDir st
 	}
 	key := fnv.New32a()
 	_, _ = key.Write([]byte(*schema))
+	lockKey := int32(key.Sum32()) //nolint:gosec // G115: Preserve the hash bits in PostgreSQL's signed key.
 	var held bool
-	if err := session.QueryRow(ctx, "SELECT pg_try_advisory_lock($1, $2)", serverLockClass, int32(key.Sum32())).Scan(&held); err != nil {
+	if err := session.QueryRow(ctx, "SELECT pg_try_advisory_lock($1, $2)", serverLockClass, lockKey).Scan(&held); err != nil {
 		return nil, fmt.Errorf("locking PostgreSQL server: %w", err)
 	}
 	if !held {
