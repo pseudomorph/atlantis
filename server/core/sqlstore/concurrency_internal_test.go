@@ -12,8 +12,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/db"
+	"github.com/runatlantis/atlantis/server/events/models"
 	. "github.com/runatlantis/atlantis/testing"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Under READ COMMITTED, ReleaseClaim's count of running jobs would not see a
@@ -146,4 +148,56 @@ func TestLostPostgresServerLockStopsAdmission(t *testing.T) {
 	Assert(t, s.CheckClaim(p) != nil, "first server kept its claim after another server started")
 	ErrContains(t, "--confirm-stopped", next.AcquireUnlockClaim(p, "recovery", "operator", false))
 	Ok(t, next.AcquireUnlockClaim(p, "recovery", "operator", true))
+}
+
+// A metadata upsert (such as StartJob) holds the repository row before
+// accessing the pull. Neither guarded writer may hold the pull while waiting
+// for that repository row.
+func TestPostgresClaimedWritesLockRepositoryBeforePull(t *testing.T) {
+	for _, operation := range []string{"project lock", "pull status"} {
+		t.Run(operation, func(t *testing.T) {
+			s := PostgresDatabase(t).Store(t)
+			p := claimed(t, s, claimPull())
+			holder := s.db.Begin()
+			Ok(t, holder.Error)
+			t.Cleanup(func() { holder.Rollback() })
+			Ok(t, holder.Model(&repository{}).Where("id IN (?)", repoIDs(holder, p.BaseRepo)).Update("clone_url", gorm.Expr("clone_url")).Error)
+			var pid int
+			Ok(t, holder.Raw("SELECT pg_backend_pid()").Scan(&pid).Error)
+
+			done := make(chan error, 1)
+			go func() {
+				if operation == "project lock" {
+					project := models.NewProject(p.BaseRepo.FullName, ".", "")
+					_, _, err := s.TryLock(models.ProjectLock{Pull: p, Project: project, Workspace: "default"})
+					done <- err
+				} else {
+					_, err := s.UpdatePullWithResults(p, nil)
+					done <- err
+				}
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var blocked bool
+				Ok(t, s.db.Raw("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))", pid).Scan(&blocked).Error)
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("write finished before repository row was unlocked: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("write did not reach the repository row lock")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			var row pull
+			Ok(t, holder.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Where("id IN (?)", pullIDs(holder, p.BaseRepo, p.Num)).Take(&row).Error)
+			Ok(t, holder.Commit().Error)
+			Ok(t, <-done)
+		})
+	}
 }

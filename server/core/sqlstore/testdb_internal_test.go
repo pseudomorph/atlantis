@@ -82,7 +82,7 @@ func forEachStore(t *testing.T, fn func(t *testing.T, s *Store)) {
 
 // gooseDialect is the Goose dialect for the store's database.
 func gooseDialect(s *Store) goose.Dialect {
-	if s.db.Dialector.Name() == "postgres" {
+	if s.db.Name() == "postgres" {
 		return goose.DialectPostgres
 	}
 	return goose.DialectSQLite3
@@ -122,7 +122,7 @@ func openUnmanaged(t *testing.T, d TestDatabase) *gorm.DB {
 func injectFailure(t *testing.T, s *Store, timing, table, message string) func() {
 	t.Helper()
 	name := "reject_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if s.db.Dialector.Name() == "postgres" {
+	if s.db.Name() == "postgres" {
 		Ok(t, s.db.Exec(fmt.Sprintf("CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION '%s'; END$$", name, message)).Error)
 		Ok(t, s.db.Exec(fmt.Sprintf("CREATE TRIGGER %s %s ON %s FOR EACH ROW EXECUTE FUNCTION %s()", name, timing, table, name)).Error)
 		return func() {
