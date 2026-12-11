@@ -184,7 +184,7 @@ func TestDurableStorageRestoresBackendDataAndWorkspace(t *testing.T) {
 	for _, workspace := range []string{"default", "staging"} {
 		t.Run(workspace, func(t *testing.T) {
 			skipUnlessDurableE2E(t)
-			repoDir, headSHA := initializeRepo(t, "simple")
+			repoDir, _ := initializeRepo(t, "simple")
 			stateDir := filepath.ToSlash(t.TempDir())
 			backend := fmt.Sprintf("terraform {\n backend \"local\" {\n path = %q\n workspace_dir = %q\n }\n}\n", stateDir+"/state.tfstate", stateDir+"/workspaces")
 			Ok(t, os.WriteFile(filepath.Join(repoDir, "backend.tf"), []byte(backend), 0600))
@@ -212,7 +212,7 @@ workflows:
 			Ok(t, os.WriteFile(filepath.Join(repoDir, "atlantis.yaml"), []byte(workflow), 0600))
 			runCmd(t, repoDir, "git", "add", "backend.tf", "atlantis.yaml")
 			runCmd(t, repoDir, "git", "commit", "-m", "explicit backend and data directory")
-			headSHA = strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
+			headSHA := strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
 			s := startDurableServer(t, repoDir, headSHA, &durableE2E{})
 			s.open(t, headSHA)
 			lastReplyContains(t, s, "Plan: 3 to add")

@@ -331,15 +331,7 @@ func (p *PlanCommandRunner) run(ctx *command.Context, cmd *CommentCommand) {
 	ctx.CommandHasErrors = result.HasErrors()
 
 	if p.autoMerger.automergeEnabled(projectCmds) && result.HasErrors() {
-		if cmd.IsForSpecificProject() {
-			p.discardTargetedPlans(ctx, projectCmds, &result)
-		} else {
-			ctx.Log.Info("deleting plans because there were errors and automerge requires all plans succeed")
-			if err := p.deletePlansAndPlanLocks(ctx, projectCmds); err != nil {
-				ctx.Log.Err("deleting pending plans: %s", err)
-			}
-			result.PlansDeleted = true
-		}
+		p.discardFailedAutomergePlans(ctx, cmd, projectCmds, &result)
 	}
 
 	var pullStatus models.PullStatus
@@ -546,6 +538,19 @@ func (p *PlanCommandRunner) deletePlansAndPlanLocks(ctx *command.Context, projec
 		return err
 	}
 	return p.deletePlanLocks(ctx, projectCmds)
+}
+
+// discardFailedAutomergePlans preserves plans outside a durable command's target.
+func (p *PlanCommandRunner) discardFailedAutomergePlans(ctx *command.Context, cmd *CommentCommand, projects []command.ProjectContext, result *command.Result) {
+	if ctx.Pull.ExecutionOwner() != "" && cmd.IsForSpecificProject() {
+		p.discardTargetedPlans(ctx, projects, result)
+		return
+	}
+	ctx.Log.Info("deleting plans because there were errors and automerge requires all plans succeed")
+	if err := p.deletePlansAndPlanLocks(ctx, projects); err != nil {
+		ctx.Log.Err("deleting pending plans: %s", err)
+	}
+	result.PlansDeleted = true
 }
 
 // discardTargetedPlans invalidates plans from this command without sweeping other projects.

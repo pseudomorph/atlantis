@@ -1284,7 +1284,7 @@ func (p *DefaultProjectCommandBuilder) buildAllProjectCommandsByPlan(ctx *comman
 	var plans []PendingPlan
 	var err error
 	if hasInventory {
-		pullDir, plans, err = p.checkoutDurablePlans(ctx, inventory)
+		_, plans, err = p.checkoutDurablePlans(ctx, inventory)
 		if err != nil {
 			return nil, err
 		}
