@@ -102,6 +102,8 @@ func projectIDs(tx *gorm.DB, repo models.Repo, p models.Project, workspace strin
 	return tx.Model(&project{}).Select("id").Where("repository_id IN (?) AND directory = ? AND name = ? AND workspace = ?", repoIDs(tx, repo), p.Path, p.ProjectName, workspace)
 }
 
+// savePull takes the repository lock before the pull lock. A transaction that
+// saves pull metadata must call it before locking a claim or pull directly.
 func savePull(tx *gorm.DB, p models.PullRequest) (pull, error) {
 	i := p.BaseRepo.StorageIdentity()
 	instance := vcsInstance{ID: uuid.NewString(), Host: i.Host, Port: i.Port, BasePath: i.BasePath, Provider: p.BaseRepo.VCSHost.Type}
