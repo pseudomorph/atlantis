@@ -119,7 +119,8 @@ work in CGO-disabled builds.
 The database owns project locks, global command locks, PR status, job records,
 live job logs, pending-plan relationships, execution claims, and cancellation
 requests.
-Artifacts can use the database or a filesystem directory.
+Artifacts can use the database or a filesystem directory. Keep filesystem
+artifacts outside the `data-dir/repos` checkout tree.
 
 ### Enable
 
@@ -186,8 +187,9 @@ stop startup.
   advisory lock.
 - A checkout lives for one command. A server removes its copy of the pull's
   working directory when a command takes ownership and again before the command
-  ends, and removes all checkouts at startup. Any server can run the next
-  command, and nothing it reads is left over from an earlier one. Apply and
+  ends, while it still holds the claim. Startup leaves any checkouts in place
+  until the next claimed command or deferred PR cleanup. Any server can run
+  the next command with a clean checkout. Apply and
   policy checks restore the plan selected in the database from artifact storage.
   Each command clones the workspaces it needs, and Atlantis-managed apply and
   policy stages run `init` against the restored plan.
@@ -211,8 +213,7 @@ other server.
 To add a server, start it with the same configuration and a new `data-dir`.
 To remove one, stop it after it drains; a server shutting down finishes its
 running commands and keeps their claims alive until then. On Kubernetes, give
-each pod its own volume for `data-dir`, for example with a StatefulSet; with
-PostgreSQL, rolling updates are allowed.
+each pod its own volume for `data-dir`, for example with a StatefulSet.
 
 If a server stops without draining, its claims stay active until their
 heartbeat expires, up to 2 minutes after the server stopped. Another server then
@@ -221,12 +222,14 @@ marks them uncertain, and the pull requests they cover need the
 restarted with the same `data-dir` gets a new instance ID, so it treats its
 earlier claims the same way.
 
-To upgrade, restart the servers one at a time with the new release. The first
-server on the new release migrates the schema while the others keep running.
-Every migration so far only adds tables, columns, and indexes, so servers on
-the previous release keep working during the rollout. A server refuses to start
-against a schema newer than it supports, so roll back a release only with a
-database backup taken before the upgrade.
+Roll between PostgreSQL releases only when they support running together on
+the same schema. If upgrading from a release that holds an advisory lock for
+the lifetime of one server to a release that allows multiple servers, drain
+and stop the old server before starting the new release. The schema changes
+are additive, but the two releases enforce different ownership rules.
+
+A server refuses to start against a schema newer than it supports. Keep a
+database backup taken before upgrading if you need to roll back.
 
 ### BoltDB deprecation
 

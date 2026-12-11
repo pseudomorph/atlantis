@@ -22,7 +22,7 @@ import (
 func TestDurableStorageLogViewerFollowsOtherInstance(t *testing.T) {
 	skipUnlessDurableE2E(t)
 	skipUnlessTerraformData(t)
-	repoDir, headSHA := initializeRepo(t, "simple")
+	repoDir, _ := initializeRepo(t, "simple")
 	signals := t.TempDir()
 	entered, proceed := filepath.Join(signals, "entered"), filepath.Join(signals, "proceed")
 	configuration := fmt.Sprintf(`resource "terraform_data" "log_probe" {
@@ -34,7 +34,7 @@ func TestDurableStorageLogViewerFollowsOtherInstance(t *testing.T) {
 	Ok(t, os.WriteFile(filepath.Join(repoDir, "probe.tf"), []byte(configuration), 0600))
 	runCmd(t, repoDir, "git", "add", "probe.tf")
 	runCmd(t, repoDir, "git", "commit", "-m", "slow apply")
-	headSHA = strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
+	headSHA := strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
 	a, b := startSharedServers(t, repoDir, headSHA)
 	a.open(t, headSHA)
 	lastReplyContains(t, a, "Plan: 4 to add")

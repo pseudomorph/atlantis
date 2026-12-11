@@ -1808,8 +1808,6 @@ func setupE2E(t *testing.T, repoDir string, opt setupOption) (events_controllers
 		SupportedVCSHosts:            []models.VCSHostType{models.Gitlab, models.Github, models.BitbucketCloud},
 		VCSClient:                    e2eVCSClient,
 	}
-	if opt.durable != nil {
-	}
 	return ctrl, e2eVCSClient, e2eGithubGetter, workingDir
 }
 

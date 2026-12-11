@@ -124,7 +124,7 @@ func (s *Store) RunMaintenance(name string, pass func()) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reserving maintenance connection: %w", err)
 	}
-	key := int32(hashKey(s.schema + "\x00" + name))
+	key := int32(hashKey(s.schema + "\x00" + name)) //nolint:gosec // G115: Preserve the hash bits in PostgreSQL's signed key.
 	var held bool
 	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, $2)", advisoryLockClass, key).Scan(&held); err != nil {
 		_ = conn.Close()
