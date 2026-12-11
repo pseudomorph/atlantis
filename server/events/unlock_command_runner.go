@@ -74,6 +74,7 @@ func (u *UnlockCommandRunner) Run(ctx *command.Context, cmd *CommentCommand) {
 				ctx.Log.Info("operator %q attested stopped execution for unlock recovery", ctx.User.Username)
 			}
 		}
+		ctx.MarkExecutionRunning()
 		numLocks, err = u.deleteLockCommand.DeleteLocksByPull(ctx.Log, baseRepo, pullNum)
 		if err != nil {
 			vcsMessage = "Failed to delete PR locks"

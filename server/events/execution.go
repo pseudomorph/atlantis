@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/db"
@@ -19,21 +20,32 @@ import (
 type ExecutionCoordinator struct {
 	Store   db.ExecutionStore
 	Drainer *Drainer
+	// WorkingDir holds this server's checkouts. Durable state lives in the
+	// database and artifact storage, so a checkout lives for one command: it
+	// is removed when the command takes ownership and again before it gives
+	// ownership up. Any server may run the next command for the pull, and
+	// nothing it reads can be left over from an earlier command.
+	WorkingDir WorkingDir
 	// NewAPIPullNumber supplies replacement candidates after an identity collision.
 	NewAPIPullNumber func() int
 }
 
 // Acquire owns the whole command, including hooks, policy, publication and cleanup.
 func (s *ExecutionCoordinator) Acquire(ctx *command.Context) (func(), error) {
-	return s.acquire(ctx, false, false)
+	return s.acquire(ctx, "", false, false)
+}
+
+// AcquireCommand records the command name when taking execution ownership.
+func (s *ExecutionCoordinator) AcquireCommand(ctx *command.Context, name command.Name) (func(), error) {
+	return s.acquire(ctx, name.String(), false, false)
 }
 
 // AcquireUnlock gives reconciliation its own admission path, including closed PRs.
 func (s *ExecutionCoordinator) AcquireUnlock(ctx *command.Context, confirmedStopped bool) (func(), error) {
-	return s.acquire(ctx, true, confirmedStopped)
+	return s.acquire(ctx, command.Unlock.String(), true, confirmedStopped)
 }
 
-func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedStopped bool) (func(), error) {
+func (s *ExecutionCoordinator) acquire(ctx *command.Context, name string, unlock, confirmedStopped bool) (func(), error) {
 	if ctx.Pull.ExecutionOwner() != "" {
 		if err := s.Store.CheckClaim(ctx.Pull); err != nil {
 			return nil, err
@@ -48,7 +60,7 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		}
 		finishDrain = s.Drainer.OpDone
 	}
-	handle := &models.Execution{Owner: uuid.NewString()}
+	handle := &models.Execution{Owner: uuid.NewString(), Command: name}
 	ctx.Pull.Execution = handle
 	ctx.Pull.BaseRepo.Execution = handle
 	var claimErr error
@@ -86,9 +98,37 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 	}
 	pull := ctx.Pull
 	stopHeartbeat := trackClaim(s.Store, handle.Owner)
+	phase := models.ExecutionSetup
+	handle.SetPhase = func(next models.ExecutionPhase) {
+		if next == phase {
+			return
+		}
+		if store, ok := s.Store.(db.ExecutionPhaseStore); ok {
+			if err := store.SetClaimPhase(pull, next); err != nil {
+				ctx.Log.Warn("recording execution phase %s: %v", next, err)
+				return
+			}
+		}
+		phase = next
+	}
+
+	if err := s.removeCheckout(ctx.Log, pull); err != nil {
+		if releaseErr := s.Store.ReleaseClaim(pull); releaseErr != nil {
+			ctx.Log.Err("releasing execution claim: %v", releaseErr)
+		}
+		stopHeartbeat()
+		finishDrain()
+		ctx.Pull.Execution = nil
+		ctx.Pull.BaseRepo.Execution = nil
+		return nil, fmt.Errorf("removing previous checkout: %w", err)
+	}
 	handle.Release = func() {
 		defer finishDrain()
 		defer stopHeartbeat()
+		handle.SetPhase(models.ExecutionCleanup)
+		if err := s.removeCheckout(ctx.Log, pull); err != nil {
+			ctx.Log.Err("removing checkout: %v", err)
+		}
 		if err := s.Store.ReleaseClaim(pull); err != nil {
 			ctx.Log.Err("releasing execution claim: %v", err)
 			if markErr := s.Store.MarkUncertain(pull); markErr != nil {
@@ -104,6 +144,17 @@ func trackClaim(store db.ExecutionStore, owner string) func() {
 		return tracker.TrackClaim(owner)
 	}
 	return func() {}
+}
+
+// removeCheckout deletes this server's checkout of the pull, if it has one.
+func (s *ExecutionCoordinator) removeCheckout(logger logging.SimpleLogging, pull models.PullRequest) error {
+	if s.WorkingDir == nil {
+		return nil
+	}
+	if _, err := s.WorkingDir.GetPullDir(pull.BaseRepo, pull); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return s.WorkingDir.Delete(logger, pull.BaseRepo, pull)
 }
 
 func (s *ExecutionCoordinator) Check(ctx command.ProjectContext) error {

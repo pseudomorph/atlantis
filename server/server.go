@@ -554,6 +554,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		default:
 			logger.Info("Utilizing Redis DB in single-node mode, host: %s, port: %d", userConfig.RedisHost, userConfig.RedisPort)
 		}
+		logger.Warn(redisDeprecationWarning)
 		database, err = redis.NewWithConfig(redis.Config{
 			Hostname:           userConfig.RedisHost,
 			Port:               userConfig.RedisPort,
@@ -592,6 +593,9 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		if err != nil {
 			_ = database.Close()
 			return nil, err
+		}
+		if warning := sharedArtifactsWarning(userConfig); warning != "" {
+			logger.Warn("%s", warning)
 		}
 		artifactStore = storage.Artifacts.Blobs
 		projectCmdOutputHandler.(*jobs.DurableOutputHandler).Service = storage.Jobs
@@ -734,6 +738,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	drainer := &events.Drainer{}
 	if storage.Execution != nil {
 		storage.Execution.Drainer = drainer
+		storage.Execution.WorkingDir = workingDir
 	}
 	statusController := &controllers.StatusController{
 		Logger:          logger,
