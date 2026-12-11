@@ -31,12 +31,12 @@ func TestLifecycleVerificationBlocksAdmissionAndFencesRetries(t *testing.T) {
 	Equals(t, 1, len(pending))
 	first := pending[0]
 	Ok(t, s.QueueLifecycleCheck(p))
-	Ok(t, s.ResolveLifecycleCheck(first))
+	Ok(t, s.ResolveLifecycleCheck(first, models.OpenPullState))
 	pending, err = s.PendingLifecycleChecks()
 	Ok(t, err)
 	Equals(t, 1, len(pending))
 	Assert(t, pending[0].LifecycleGeneration > first.LifecycleGeneration, "old verification cleared a newer retry")
-	Ok(t, s.ResolveLifecycleCheck(pending[0]))
+	Ok(t, s.ResolveLifecycleCheck(pending[0], models.OpenPullState))
 	Ok(t, s.AcquireClaim(p, "verified-open"))
 }
 
@@ -52,7 +52,7 @@ func TestLifecycleVerificationStopsQueuedProjectsWithoutLosingOwnership(t *testi
 	Ok(t, s.CheckClaim(p))
 	pending, err := s.PendingLifecycleChecks()
 	Ok(t, err)
-	Ok(t, s.ResolveLifecycleCheck(pending[0]))
+	Ok(t, s.ResolveLifecycleCheck(pending[0], models.OpenPullState))
 	cancelled, err = s.IsCancelled(p)
 	Ok(t, err)
 	Assert(t, !cancelled, "verified open pull stayed cancelled")
@@ -75,7 +75,7 @@ func TestPendingLifecycleVerificationBlocksJobAdmission(t *testing.T) {
 	checks, err := s.PendingLifecycleChecks()
 	Ok(t, err)
 	Equals(t, 1, len(checks))
-	Ok(t, s.ResolveLifecycleCheck(checks[0]))
+	Ok(t, s.ResolveLifecycleCheck(checks[0], models.OpenPullState))
 	Ok(t, s.StartJob(queued))
 	recorded, err = s.Job(queued.ID)
 	Ok(t, err)

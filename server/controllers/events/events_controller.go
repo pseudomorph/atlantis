@@ -521,6 +521,16 @@ func (e *VCSEventsController) handleBitbucketServerPullRequestEvent(logger loggi
 		return
 	}
 	pullEventType := e.Parser.GetBitbucketServerPullEventType(eventType)
+	// Only the signed body can establish a permanent deletion. The event
+	// header is routing information and is outside the signature.
+	if eventType == bitbucketserver.PullDeletedHeader && len(e.BitbucketWebhookSecret) != 0 {
+		var payload struct {
+			EventKey string `json:"eventKey"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil && payload.EventKey == bitbucketserver.PullDeletedHeader {
+			pullEventType = models.DeletedPullEvent
+		}
+	}
 
 	// Annotate logger with repo and pull/merge request number.
 	logger = logger.With(
@@ -597,6 +607,17 @@ func (e *VCSEventsController) handlePullRequestEvent(logger logging.SimpleLoggin
 		}
 	}
 
+	if eventType == models.DeletedPullEvent {
+		if closer, ok := e.PullReopener.(interface {
+			CloseDeletedPull(models.PullRequest) error
+		}); ok {
+			if err := closer.CloseDeletedPull(pull); err != nil {
+				return HTTPResponse{body: err.Error(), err: HTTPError{code: http.StatusServiceUnavailable, err: err}}
+			}
+			return HTTPResponse{body: "Pull request deletion recorded for cleanup"}
+		}
+		eventType = models.ClosedPullEvent
+	}
 	if e.PullReopener != nil && e.LivePullHeadFetcher != nil && (eventType == models.OpenedPullEvent || eventType == models.ReopenedPullEvent || eventType == models.ClosedPullEvent) {
 		current, err := e.LivePullHeadFetcher.GetLivePullIdentity(command.ProjectContext{Pull: pull, Log: logger})
 		if err != nil {

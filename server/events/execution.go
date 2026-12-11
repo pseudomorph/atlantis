@@ -52,7 +52,7 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 	ctx.Pull.Execution = handle
 	ctx.Pull.BaseRepo.Execution = handle
 	var claimErr error
-	for attempt := 0; attempt < 8; attempt++ {
+	for range 8 {
 		if unlock {
 			recovery, ok := s.Store.(interface {
 				AcquireUnlockClaim(models.PullRequest, string, string, bool) error
