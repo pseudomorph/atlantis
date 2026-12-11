@@ -121,3 +121,31 @@ func TestDurableOutputDrainsFinalFlushAfterEmptyRead(t *testing.T) {
 		})
 	}
 }
+
+func TestDurableOutputReportsMissingArchive(t *testing.T) {
+	store, err := sqlstore.OpenServer(t.TempDir())
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, store.Close()) })
+	archive, err := artifacts.NewFilesystem(t.TempDir())
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, archive.Close()) })
+	pull := models.PullRequest{Num: 1, BaseRepo: models.Repo{FullName: "org/repo"}, Execution: &models.Execution{Owner: uuid.NewString()}}
+	Ok(t, store.AcquireClaim(pull, pull.ExecutionOwner()))
+	job := models.Job{ID: uuid.NewString(), Pull: pull, Kind: models.CommandJob, Command: "version", Project: models.NewProject(pull.BaseRepo.FullName, ".", ""), Workspace: "default"}
+	Ok(t, store.StartJob(job))
+	journal := &logs.Service{Records: store, Archive: archive}
+	Ok(t, journal.Append(job.ID, []byte("archived output\n")))
+	Ok(t, store.FinishJob(job.ID, "succeeded", ""))
+	Ok(t, journal.ArchiveSealed())
+	Ok(t, archive.Delete(logs.Key(job.ID)))
+
+	handler := &jobs.DurableOutputHandler{Service: &jobs.Service{Store: store, Logs: journal}, Logger: logging.NewNoopLogger(t)}
+	Assert(t, handler.IsKeyExists(job.ID), "job should remain visible")
+	receiver := make(chan string, 1)
+	handler.Register(job.ID, receiver)
+	line, ok := <-receiver
+	Assert(t, ok, "missing archive was reported as a normal end of output")
+	Equals(t, "Atlantis could not read this job's log. See the server log for details.", line)
+	_, ok = <-receiver
+	Assert(t, !ok, "stream should end after the read error")
+}

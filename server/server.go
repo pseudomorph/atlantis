@@ -471,7 +471,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	var projectCmdOutputHandler jobs.ProjectCommandOutputHandler
 
 	if userConfig.Storage != nil {
-		projectCmdOutputHandler = &jobs.DurableOutputHandler{}
+		projectCmdOutputHandler = &jobs.DurableOutputHandler{Logger: logger}
 	} else if userConfig.TFEToken != "" && !userConfig.TFELocalExecutionMode {
 		// When TFE is enabled and using remote execution mode log streaming is not necessary.
 		projectCmdOutputHandler = &jobs.NoopProjectOutputHandler{}
