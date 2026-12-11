@@ -85,8 +85,10 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		return nil, claimErr
 	}
 	pull := ctx.Pull
+	stopHeartbeat := trackClaim(s.Store, handle.Owner)
 	handle.Release = func() {
 		defer finishDrain()
+		defer stopHeartbeat()
 		if err := s.Store.ReleaseClaim(pull); err != nil {
 			ctx.Log.Err("releasing execution claim: %v", err)
 			if markErr := s.Store.MarkUncertain(pull); markErr != nil {
@@ -95,6 +97,13 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, unlock, confirmedSt
 		}
 	}
 	return handle.Close, nil
+}
+
+func trackClaim(store db.ExecutionStore, owner string) func() {
+	if tracker, ok := store.(interface{ TrackClaim(string) func() }); ok {
+		return tracker.TrackClaim(owner)
+	}
+	return func() {}
 }
 
 func (s *ExecutionCoordinator) Check(ctx command.ProjectContext) error {
@@ -143,8 +152,10 @@ func (s *ExecutionCoordinator) RecoverAPIJob(id, actor string, logger logging.Si
 		return models.PullRequest{}, nil, err
 	}
 	handle := pull.Execution
+	stopHeartbeat := trackClaim(s.Store, handle.Owner)
 	handle.Release = func() {
 		defer finish()
+		defer stopHeartbeat()
 		if err := s.Store.ReleaseClaim(pull); err != nil {
 			logger.Err("releasing API recovery ownership: %v", err)
 			if err := s.Store.MarkUncertain(pull); err != nil {

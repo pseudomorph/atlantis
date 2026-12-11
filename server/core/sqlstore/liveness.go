@@ -6,6 +6,8 @@ package sqlstore
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -29,16 +31,44 @@ func claimExpired(claim executionClaim, now time.Time, expiry time.Duration) boo
 	return claim.State == "active" && claim.HeartbeatAt.Before(now.Add(-expiry))
 }
 
-// RefreshClaimHeartbeats records a heartbeat for every active claim this server
-// instance holds. It is one conditional update; a claim that the sweep or a
-// recovery has already changed no longer matches and is not revived.
+// TrackClaim keeps an admitted owner eligible for heartbeats while it is in
+// use. The caller must stop tracking when work ends, even if the final write fails.
+func (s *Store) TrackClaim(owner string) func() {
+	s.claimMu.Lock()
+	if s.liveClaims == nil {
+		s.liveClaims = make(map[string]struct{})
+	}
+	s.liveClaims[owner] = struct{}{}
+	s.claimMu.Unlock()
+	return func() {
+		s.claimMu.Lock()
+		delete(s.liveClaims, owner)
+		s.claimMu.Unlock()
+	}
+}
+
+// RefreshClaimHeartbeats refreshes only active claims with live work in this
+// process. A sweep or recovery can change a claim without it being revived.
 func (s *Store) RefreshClaimHeartbeats() (int64, error) {
+	s.claimMu.Lock()
+	owners := slices.Collect(maps.Keys(s.liveClaims))
+	s.claimMu.Unlock()
+	if len(owners) == 0 {
+		return 0, nil
+	}
 	now, err := databaseNow(s.db)
 	if err != nil {
 		return 0, err
 	}
-	result := s.db.Model(&executionClaim{}).Where("server_instance_id = ? AND state = ?", s.instance, "active").Update("heartbeat_at", now)
-	return result.RowsAffected, result.Error
+	var count int64
+	for batch := range slices.Chunk(owners, 500) {
+		result := s.db.Model(&executionClaim{}).Where("server_instance_id = ? AND state = ? AND owner IN ?", s.instance, "active", batch).Update("heartbeat_at", now)
+		if result.Error != nil {
+			return count, result.Error
+		}
+		count += result.RowsAffected
+	}
+	return count, nil
 }
 
 // ExpireClaims marks active claims whose heartbeat is older than the expiry
