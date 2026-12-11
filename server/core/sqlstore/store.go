@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -41,6 +42,9 @@ type Store struct {
 	instance string
 	// claimExpiry is how long a claim may go without a heartbeat before it is uncertain.
 	claimExpiry time.Duration
+	// liveClaims holds owners with work running in this process.
+	claimMu    sync.Mutex
+	liveClaims map[string]struct{}
 }
 
 var _ db.Database = (*Store)(nil)

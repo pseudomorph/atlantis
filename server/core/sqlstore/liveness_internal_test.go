@@ -11,7 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/db"
+	"github.com/runatlantis/atlantis/server/events"
+	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
+	"github.com/runatlantis/atlantis/server/logging"
 	. "github.com/runatlantis/atlantis/testing"
 )
 
@@ -66,6 +69,9 @@ func TestHeartbeatRefreshesOnlyThisInstancesActiveClaims(t *testing.T) {
 	uncertain := claimPull()
 	uncertain.Num += 2
 	uncertain = claimed(t, s, uncertain)
+	defer s.TrackClaim(mine.ExecutionOwner())()
+	defer s.TrackClaim(other.ExecutionOwner())()
+	defer s.TrackClaim(uncertain.ExecutionOwner())()
 	old := databaseTime(time.Now().Add(-time.Hour))
 	Ok(t, s.db.Model(&executionClaim{}).Where("1 = 1").Update("heartbeat_at", old).Error)
 	Ok(t, s.db.Model(&executionClaim{}).Where("owner = ?", other.ExecutionOwner()).Update("server_instance_id", "other-instance").Error)
@@ -135,6 +141,7 @@ func TestLiveClaimIsNeverSwept(t *testing.T) {
 	s := conformanceStore(t)
 	s.claimExpiry = 500 * time.Millisecond
 	p := claimed(t, s, claimPull())
+	defer s.TrackClaim(p.ExecutionOwner())()
 	j := claimJob(p, uuid.NewString())
 	Ok(t, s.StartJob(j))
 	stop := make(chan struct{})
@@ -254,4 +261,47 @@ func TestStartupMarksEarlierInstancesUncertain(t *testing.T) {
 	Equals(t, "uncertain", earlier.State)
 	Equals(t, first.InstanceID(), earlier.ServerInstanceID)
 	Ok(t, second.CheckClaim(mine))
+}
+
+// These writes fail during the same outage, leaving the durable row active.
+type unavailableClaimWrites struct{ *Store }
+
+func (unavailableClaimWrites) ReleaseClaim(models.PullRequest) error {
+	return errors.New("database unavailable")
+}
+
+func (unavailableClaimWrites) MarkUncertain(models.PullRequest) error {
+	return errors.New("database unavailable")
+}
+
+func TestEndedWorkStopsRefreshingWhenClaimWritesFail(t *testing.T) {
+	store := conformanceStore(t)
+	logger := logging.NewNoopLogger(t)
+	execution := events.ExecutionCoordinator{Store: unavailableClaimWrites{store}}
+	first := &command.Context{Log: logger, Pull: claimPull()}
+	finishFirst, err := execution.Acquire(first)
+	Ok(t, err)
+	defer finishFirst()
+	second := &command.Context{Log: logger, Pull: claimPull()}
+	second.Pull.Num++
+	finishSecond, err := execution.Acquire(second)
+	Ok(t, err)
+	defer finishSecond()
+
+	refreshed, err := store.RefreshClaimHeartbeats()
+	Ok(t, err)
+	Equals(t, int64(2), refreshed)
+	finishFirst()
+	Equals(t, "active", storedClaim(t, store, first.Pull.ExecutionOwner()).State)
+
+	staleClaim(t, store, first.Pull.ExecutionOwner(), store.InstanceID())
+	staleClaim(t, store, second.Pull.ExecutionOwner(), store.InstanceID())
+	refreshed, err = store.RefreshClaimHeartbeats()
+	Ok(t, err)
+	Equals(t, int64(1), refreshed)
+	expired, err := store.ExpireClaims()
+	Ok(t, err)
+	Equals(t, 1, expired)
+	Equals(t, "uncertain", storedClaim(t, store, first.Pull.ExecutionOwner()).State)
+	Ok(t, store.CheckClaim(second.Pull))
 }

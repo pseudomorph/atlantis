@@ -96,6 +96,7 @@ func (p *PullClosedExecutor) CleanUpPull(logger logging.SimpleLogging, repo mode
 				return nil
 			}
 			pull, repo = owned, owned.BaseRepo
+			defer trackClaim(p.Executions, pull.ExecutionOwner())()
 			defer func() {
 				if err := p.Executions.ReleaseClaim(pull); err != nil {
 					logger.Err("releasing cleanup ownership: %v", err)
