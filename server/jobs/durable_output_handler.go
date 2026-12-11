@@ -11,11 +11,13 @@ import (
 
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
+	"github.com/runatlantis/atlantis/server/logging"
 )
 
 // DurableOutputHandler reads history from storage; subscriptions hold no authoritative output.
 type DurableOutputHandler struct {
 	Service   *Service
+	Logger    logging.SimpleLogging
 	mu        sync.Mutex
 	receivers map[chan string]context.CancelFunc
 }
@@ -54,6 +56,7 @@ func (h *DurableOutputHandler) Register(id string, receiver chan string) {
 	defer func() { cancel(); h.mu.Lock(); delete(h.receivers, receiver); h.mu.Unlock(); close(receiver) }()
 	journal, err := h.Service.LogService()
 	if err != nil {
+		h.reportReadError(ctx, id, receiver, err)
 		return
 	}
 	var offset int64
@@ -62,11 +65,16 @@ func (h *DurableOutputHandler) Register(id string, receiver chan string) {
 	defer ticker.Stop()
 	for {
 		job, err := h.Service.Store.Job(id)
-		if err != nil || job == nil || job.Private {
+		if err != nil {
+			h.reportReadError(ctx, id, receiver, err)
+			return
+		}
+		if job == nil || job.Private {
 			return
 		}
 		data, next, err := journal.ReadAfter(job.ID, offset)
 		if err != nil {
+			h.reportReadError(ctx, id, receiver, err)
 			return
 		}
 		lines := strings.Split(partial+string(data), "\n")
@@ -84,11 +92,15 @@ func (h *DurableOutputHandler) Register(id string, receiver chan string) {
 			continue
 		}
 		stream, err := journal.Info(id)
+		if err != nil {
+			h.reportReadError(ctx, id, receiver, err)
+			return
+		}
 		// A final flush may commit between the empty read and the seal check.
-		if err == nil && stream != nil && stream.DeletedAt == nil && stream.ByteLength > offset {
+		if stream != nil && stream.DeletedAt == nil && stream.ByteLength > offset {
 			continue
 		}
-		if err != nil || stream == nil || stream.SealedAt != nil || job.State != "running" {
+		if stream == nil || stream.SealedAt != nil || job.State != "running" {
 			if partial != "" {
 				select {
 				case receiver <- partial:
@@ -104,6 +116,16 @@ func (h *DurableOutputHandler) Register(id string, receiver chan string) {
 		}
 	}
 }
+func (h *DurableOutputHandler) reportReadError(ctx context.Context, id string, receiver chan string, err error) {
+	if h.Logger != nil {
+		h.Logger.Err("reading durable job log %q: %v", id, err)
+	}
+	select {
+	case receiver <- "Atlantis could not read this job's log. See the server log for details.":
+	case <-ctx.Done():
+	}
+}
+
 func (h *DurableOutputHandler) Deregister(_ string, receiver chan string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
