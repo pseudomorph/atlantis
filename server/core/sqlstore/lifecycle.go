@@ -47,9 +47,43 @@ func (s *Store) PendingLifecycleChecks() ([]models.PullRequest, error) {
 	return out, nil
 }
 
-func (s *Store) ResolveLifecycleCheck(p models.PullRequest) error {
+// CloseDeletedPull records a provider-confirmed deletion and supersedes any
+// pending verification. The normal closed-pull worker releases its locks.
+func (s *Store) CloseDeletedPull(p models.PullRequest) error {
+	p.State = models.ClosedPullState
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		row, err := savePull(tx, p)
+		if err != nil {
+			return err
+		}
+		if _, err := lockPull(tx, row.ID); err != nil {
+			return err
+		}
+		if err := recordPullClosure(tx, row.ID); err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM pending_pull_lifecycles WHERE pull_id = ?", row.ID).Error
+	})
+}
+
+// ResolveLifecycleCheck applies a live VCS result only to the generation it
+// verified. A terminal deletion can remove that generation while VCS is queried.
+func (s *Store) ResolveLifecycleCheck(p models.PullRequest, state models.PullRequestState) error {
 	if p.LifecycleGeneration == 0 {
 		return fmt.Errorf("lifecycle verification generation is missing")
 	}
-	return s.db.Exec("DELETE FROM pending_pull_lifecycles WHERE pull_id IN (?) AND generation = ?", pullIDs(s.db, p.BaseRepo, p.Num), p.LifecycleGeneration).Error
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		row, err := lockPull(tx, pullIDs(tx, p.BaseRepo, p.Num))
+		if err != nil {
+			return err
+		}
+		result := tx.Exec("DELETE FROM pending_pull_lifecycles WHERE pull_id = ? AND generation = ?", row.ID, p.LifecycleGeneration)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		if state == models.ClosedPullState {
+			return recordPullClosure(tx, row.ID)
+		}
+		return tx.Model(&pull{}).Where("id = ? AND closed = ?", row.ID, true).Update("reopen_requested", true).Error
+	})
 }

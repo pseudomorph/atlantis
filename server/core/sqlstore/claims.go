@@ -168,12 +168,21 @@ func (s *Store) ClosePull(p models.PullRequest) error {
 		if _, err := lockPull(tx, row.ID); err != nil {
 			return err
 		}
-		now, err := databaseNow(tx)
-		if err != nil {
-			return err
-		}
-		return tx.Model(&pull{}).Where("id = ?", row.ID).Updates(map[string]any{"closed": true, "cancelled": true, "reopen_requested": false, "closed_at": gorm.Expr("COALESCE(closed_at, ?)", now), "closure_generation": gorm.Expr("CASE WHEN closed THEN closure_generation ELSE closure_generation + 1 END"), "cleanup_complete": gorm.Expr("CASE WHEN closed THEN cleanup_complete ELSE ? END", false)}).Error
+		return recordPullClosure(tx, row.ID)
 	})
+}
+
+func recordPullClosure(tx *gorm.DB, pullID string) error {
+	now, err := databaseNow(tx)
+	if err != nil {
+		return err
+	}
+	return tx.Model(&pull{}).Where("id = ?", pullID).Updates(map[string]any{
+		"closed": true, "cancelled": true, "reopen_requested": false,
+		"closed_at":          gorm.Expr("COALESCE(closed_at, ?)", now),
+		"closure_generation": gorm.Expr("CASE WHEN closed THEN closure_generation ELSE closure_generation + 1 END"),
+		"cleanup_complete":   gorm.Expr("CASE WHEN closed THEN cleanup_complete ELSE ? END", false),
+	}).Error
 }
 
 // RequestReopen records a reopened pull request. The next claim reopens it once

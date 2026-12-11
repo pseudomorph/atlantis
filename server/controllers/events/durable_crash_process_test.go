@@ -46,7 +46,7 @@ func TestDurableStorageCrashDuringApplyAndUnlockRecovery(t *testing.T) {
 	if installed.LessThan(version.Must(version.NewVersion("1.4.0"))) {
 		t.Skip("terraform_data process test requires Terraform >= 1.4")
 	}
-	repoDir, headSHA := initializeRepo(t, "simple")
+	repoDir, _ := initializeRepo(t, "simple")
 	signals := t.TempDir()
 	ready, done := filepath.Join(signals, "entered"), filepath.Join(signals, "finished")
 	pidFile := filepath.Join(signals, "terraform.pid")
@@ -62,7 +62,7 @@ func TestDurableStorageCrashDuringApplyAndUnlockRecovery(t *testing.T) {
 	Ok(t, os.WriteFile(file, []byte(configuration), 0600))
 	runCmd(t, repoDir, "git", "add", "crash.tf")
 	runCmd(t, repoDir, "git", "commit", "-m", "controlled apply interruption")
-	headSHA = strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
+	headSHA := strings.TrimSpace(runCmd(t, repoDir, "git", "rev-parse", "HEAD"))
 	dataDir := t.TempDir()
 	executable, err := os.Executable()
 	Ok(t, err)
@@ -91,7 +91,7 @@ func TestDurableStorageCrashDuringApplyAndUnlockRecovery(t *testing.T) {
 		}
 	}
 	Ok(t, child.Process.Kill())
-	<-exited
+	Assert(t, <-exited != nil, "killed server process exited successfully")
 
 	restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: dataDir})
 	before, err := restarted.storage.Store.Jobs()

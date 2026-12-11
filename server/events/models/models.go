@@ -284,6 +284,7 @@ const (
 	ClosedPullEvent
 	OtherPullEvent
 	ReopenedPullEvent
+	DeletedPullEvent
 )
 
 func (p PullRequestEventType) String() string {
@@ -296,6 +297,8 @@ func (p PullRequestEventType) String() string {
 		return "closed"
 	case OtherPullEvent:
 		return "other"
+	case DeletedPullEvent:
+		return "deleted"
 	case ReopenedPullEvent:
 		return "reopened"
 	}

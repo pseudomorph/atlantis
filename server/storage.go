@@ -8,7 +8,6 @@ import (
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
 	"github.com/runatlantis/atlantis/server/events"
 	"github.com/runatlantis/atlantis/server/events/command"
-	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/jobs"
 	"github.com/runatlantis/atlantis/server/logging"
 )
@@ -50,17 +49,8 @@ func (s *storageRuntime) Maintain(worker *events.PullClosedExecutor, logger logg
 				logger.Err("verifying queued closure: %v", err)
 				continue
 			}
-			if current.State == models.ClosedPullState {
-				err = s.Store.ClosePull(current)
-			} else {
-				err = s.Store.RequestReopen(current)
-			}
-			if err != nil {
+			if err := s.Store.ResolveLifecycleCheck(pull, current.State); err != nil {
 				logger.Err("recording verified lifecycle: %v", err)
-				continue
-			}
-			if err := s.Store.ResolveLifecycleCheck(pull); err != nil {
-				logger.Err("clearing lifecycle verification: %v", err)
 			}
 		}
 		ready, err := s.Store.ClosedPullsReady()
