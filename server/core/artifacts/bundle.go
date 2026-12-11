@@ -299,7 +299,7 @@ func (s *Service) restoreSnapshot(snapshot models.PlanSnapshot, planPath, showPa
 			return err
 		}
 		hash := sha256.New()
-		size, err := io.Copy(io.MultiWriter(output, hash), reader)
+		size, err := io.CopyN(io.MultiWriter(output, hash), reader, file.Size)
 		closeErr := output.Close()
 		if err != nil {
 			return err
@@ -314,8 +314,12 @@ func (s *Service) restoreSnapshot(snapshot models.PlanSnapshot, planPath, showPa
 	if _, err = reader.Next(); err != io.EOF {
 		return fmt.Errorf("unexpected snapshot archive member")
 	}
-	// Drain gzip to verify its checksum, including any trailing compressed data.
-	if _, err = io.Copy(io.Discard, gz); err != nil {
+	// Reading to gzip EOF verifies the checksum. Reject any decoded bytes
+	// beyond the tar terminator without decompressing the rest of the stream.
+	var trailing [1]byte
+	if n, err := io.ReadFull(gz, trailing[:]); n != 0 {
+		return fmt.Errorf("unexpected data after snapshot archive")
+	} else if err != io.EOF {
 		return err
 	}
 	if err = os.MkdirAll(root, 0700); err != nil {

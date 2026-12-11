@@ -65,7 +65,7 @@ func (s *Service) snapshotPlan(ctx command.ProjectContext, directory, planPath, 
 					return fmt.Errorf("workflow snapshot includes Terraform data directory")
 				}
 			}
-			for _, part := range strings.Split(relative, "/") {
+			for part := range strings.SplitSeq(relative, "/") {
 				if part == ".git" || part == ".terraform" || strings.HasSuffix(part, ".tfstate") || strings.HasSuffix(part, ".tfstate.backup") {
 					return fmt.Errorf("workflow snapshot path %q contains excluded state or cache data", relative)
 				}

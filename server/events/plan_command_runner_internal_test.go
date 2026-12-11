@@ -410,9 +410,21 @@ func equalUnlockIfOwnedByPullCalls(calls []unlockIfOwnedByPullCall, expected []u
 	return slices.Equal(calls, expected)
 }
 
-func TestPlanCommandRunner_DiscardTargetedPlansPreservesUnselected(t *testing.T) {
+func TestPlanCommandRunner_DiscardFailedAutomergePlans(t *testing.T) {
+	for _, storage := range []string{"legacy", "durable"} {
+		t.Run(storage, func(t *testing.T) {
+			testDiscardFailedAutomergePlans(t, storage == "durable")
+		})
+	}
+}
+
+func testDiscardFailedAutomergePlans(t *testing.T, durable bool) {
+	t.Helper()
 	repo := models.Repo{FullName: "owner/repo"}
 	pull := models.PullRequest{BaseRepo: repo, Num: 1}
+	if durable {
+		pull.Execution = &models.Execution{Owner: "test-run"}
+	}
 	pullDir := t.TempDir()
 	selected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "default", ProjectName: "app"}
 	unselected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "staging", ProjectName: "app"}
@@ -434,11 +446,18 @@ func TestPlanCommandRunner_DiscardTargetedPlansPreservesUnselected(t *testing.T)
 		Command: command.Plan, RepoRelDir: ".", Workspace: selected.Workspace, ProjectName: selected.ProjectName,
 		ProjectCommandOutput: command.ProjectCommandOutput{PlanSuccess: &models.PlanSuccess{PlanHash: "selected-hash"}},
 	}}}
-	runner.discardTargetedPlans(ctx, []command.ProjectContext{selected}, &result)
+	runner.discardFailedAutomergePlans(ctx, &CommentCommand{ProjectName: "app"}, []command.ProjectContext{selected}, &result)
 	if _, err := os.Stat(selectedPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("selected plan should be gone, got %v", err)
 	}
-	if _, err := os.Stat(unselectedPath); err != nil {
+	_, err := os.Stat(unselectedPath)
+	if !durable {
+		if !result.PlansDeleted || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy targeted failure should delete every plan, got %+v, %v", result, err)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("unselected plan should remain: %v", err)
 	}
 	project := result.ProjectResults[0]

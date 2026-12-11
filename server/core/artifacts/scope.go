@@ -68,8 +68,8 @@ func (s Scoped) List() ([]Object, error) {
 	}
 	var out []Object
 	for _, o := range objects {
-		if strings.HasPrefix(o.Key, s.Prefix+"/") {
-			o.Key = strings.TrimPrefix(o.Key, s.Prefix+"/")
+		if relative, ok := strings.CutPrefix(o.Key, s.Prefix+"/"); ok {
+			o.Key = relative
 			out = append(out, o)
 		}
 	}
