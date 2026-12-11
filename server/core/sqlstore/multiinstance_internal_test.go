@@ -93,11 +93,7 @@ func TestConcurrentStartupMigratesOnce(t *testing.T) {
 	errs := make([]error, servers)
 	var wg sync.WaitGroup
 	for i := range servers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			stores[i], errs[i] = d.OtherServer(t).Open()
-		}()
+		wg.Go(func() { stores[i], errs[i] = d.OtherServer(t).Open() })
 	}
 	wg.Wait()
 	for i := range servers {

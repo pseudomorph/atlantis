@@ -19,6 +19,7 @@ import (
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/jobs"
 	"github.com/runatlantis/atlantis/server/logging"
+	"github.com/runatlantis/atlantis/server/utils"
 )
 
 // openDurableStore opens the configured durable-storage database.
@@ -56,6 +57,49 @@ func sharedArtifactsWarning(config UserConfig) string {
 		"servers sharing the postgres database must all use one artifact directory on a shared disk with atomic rename"
 }
 
+// filesystemArtifactDirectory keeps artifacts outside the per-pull checkouts
+// that Atlantis can delete while holding an execution claim.
+func filesystemArtifactDirectory(dataDir, directory string) (string, error) {
+	checkouts, err := filepath.Abs(filepath.Join(dataDir, events.WorkingDirPrefix))
+	if err != nil {
+		return "", err
+	}
+	artifactsDir, err := filepath.Abs(directory)
+	if err != nil {
+		return "", err
+	}
+	if utils.EnsureSubPath(checkouts, artifactsDir) == nil {
+		return "", fmt.Errorf("filesystem artifacts must be outside the checkout directory %q", checkouts)
+	}
+	resolvedCheckouts, err := resolveDirectory(checkouts)
+	if err != nil {
+		return "", err
+	}
+	resolvedArtifacts, err := resolveDirectory(artifactsDir)
+	if err != nil {
+		return "", err
+	}
+	if utils.EnsureSubPath(resolvedCheckouts, resolvedArtifacts) == nil {
+		return "", fmt.Errorf("filesystem artifacts must be outside the checkout directory %q", resolvedCheckouts)
+	}
+	return resolvedArtifacts, nil
+}
+
+// resolveDirectory resolves symlinks in an absolute path even when the
+// directory will be created later.
+func resolveDirectory(path string) (string, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return filepath.EvalSymlinks(path)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	parent, err := resolveDirectory(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
 type storageRuntime struct {
 	Store               *sqlstore.Store
 	Claims              db.ExecutionStore
@@ -74,7 +118,11 @@ func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntim
 	case "", "database":
 		blobs = sqlstore.BlobStore{Store: store}
 	case "filesystem":
-		raw, err = artifacts.NewFilesystem(config.Storage.ArtifactDirectory(config.DataDir))
+		directory, pathErr := filesystemArtifactDirectory(config.DataDir, config.Storage.ArtifactDirectory(config.DataDir))
+		if pathErr != nil {
+			return nil, fmt.Errorf("validating artifact directory: %w", pathErr)
+		}
+		raw, err = artifacts.NewFilesystem(directory)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("opening artifact storage: %w", err)
@@ -92,14 +140,6 @@ func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntim
 	if err = store.MarkPreviousExecutionsUncertain(); err != nil {
 		_ = blobs.Close()
 		return nil, err
-	}
-	// Checkouts live for one command. A new process owns no command, so any
-	// checkout left on disk belongs to a process that stopped.
-	if config.DataDir != "" {
-		if err = os.RemoveAll(filepath.Join(config.DataDir, events.WorkingDirPrefix)); err != nil {
-			_ = blobs.Close()
-			return nil, fmt.Errorf("removing checkouts left by an earlier process: %w", err)
-		}
 	}
 	logRetention, planArtifacts, err := config.Storage.Durations()
 	if err != nil {
@@ -119,7 +159,7 @@ func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntim
 	}, nil
 }
 
-// Heartbeat refreshes the claims this server instance holds, then marks claims
+// Heartbeat refreshes claims with live work in this process, then marks claims
 // whose heartbeat has expired uncertain. With SQLite, startup already made
 // earlier claims uncertain, so the sweep only finds claims whose own refresh
 // stopped. With PostgreSQL every server sweeps, which is how the claims of a

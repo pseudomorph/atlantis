@@ -187,6 +187,7 @@ func TestDurableHeartbeatRefreshesAndSweeps(t *testing.T) {
 	pull := models.PullRequest{BaseRepo: models.Repo{FullName: "org/repo"}, Num: 1, State: models.OpenPullState}
 	pull.Execution = &models.Execution{Owner: uuid.NewString()}
 	Ok(t, store.AcquireClaim(pull, pull.ExecutionOwner()))
+	defer store.TrackClaim(pull.ExecutionOwner())()
 	heartbeat := runtime.Heartbeat(logging.NewNoopLogger(t))
 	heartbeat()
 	// A refreshed claim is live, so the sweep in the same round leaves it active.
@@ -216,24 +217,50 @@ func TestSharedArtifactsWarning(t *testing.T) {
 	}
 }
 
-// A new process owns no command, so startup removes checkouts an earlier
-// process left and keeps the rest of the data directory.
-func TestDurableStartupRemovesLeftoverCheckouts(t *testing.T) {
-	store, err := sqlstore.OpenServer(t.TempDir())
-	Ok(t, err)
-	defer store.Close()
+func TestDurableStartupLeavesCheckoutsForClaimedCleanup(t *testing.T) {
 	dataDir := t.TempDir()
-	leftover := filepath.Join(dataDir, "repos", "github.com", "org", "repo", "1", "default", "default.tfplan")
+	store, err := sqlstore.OpenServer(dataDir)
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, store.Close()) })
+	leftover := filepath.Join(dataDir, events.WorkingDirPrefix, "github.com", "org", "repo", "1", "default", "default.tfplan")
 	Ok(t, os.MkdirAll(filepath.Dir(leftover), 0700))
 	Ok(t, os.WriteFile(leftover, []byte("old plan"), 0600))
-	kept := filepath.Join(dataDir, "bin", "terraform")
-	Ok(t, os.MkdirAll(filepath.Dir(kept), 0700))
-	Ok(t, os.WriteFile(kept, []byte("binary"), 0600))
 	runtime, err := newStorageRuntime(store, UserConfig{DataDir: dataDir, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: "sqlite"}}})
 	Ok(t, err)
-	defer runtime.Artifacts.Blobs.Close()
-	_, err = os.Stat(filepath.Join(dataDir, "repos"))
-	Assert(t, os.IsNotExist(err), "startup kept an earlier checkout")
-	_, err = os.Stat(kept)
+	t.Cleanup(func() { Ok(t, runtime.Artifacts.Blobs.Close()) })
+	data, err := os.ReadFile(leftover)
 	Ok(t, err)
+	Equals(t, "old plan", string(data))
+}
+
+func TestDurableFilesystemArtifactsStayOutsideCheckouts(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenServer(dataDir)
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, store.Close()) })
+	checkouts := filepath.Join(dataDir, events.WorkingDirPrefix)
+	Ok(t, os.Mkdir(checkouts, 0700))
+	alias := filepath.Join(t.TempDir(), "checkout-alias")
+	Ok(t, os.Symlink(checkouts, alias))
+	for _, tc := range []struct {
+		name, directory string
+		rejected        bool
+	}{
+		{"checkout root", checkouts, true},
+		{"checkout child", filepath.Join(checkouts, "github.com", "artifacts"), true},
+		{"aliased checkout child", filepath.Join(alias, "github.com", "artifacts"), true},
+		{"sibling", filepath.Join(dataDir, "repos-artifacts"), false},
+		{"default", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := UserConfig{DataDir: dataDir, Storage: &StorageConfig{Artifacts: StorageArtifactsConfig{Type: "filesystem", Directory: tc.directory}}}
+			runtime, err := newStorageRuntime(store, config)
+			if tc.rejected {
+				ErrContains(t, "filesystem artifacts must be outside the checkout directory", err)
+				return
+			}
+			Ok(t, err)
+			Ok(t, runtime.Artifacts.Blobs.Close())
+		})
+	}
 }
