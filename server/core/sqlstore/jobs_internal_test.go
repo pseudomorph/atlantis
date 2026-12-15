@@ -12,7 +12,7 @@ import (
 )
 
 func TestOpenPullJobsListsVisibleJobsAndHooks(t *testing.T) {
-	store := conformanceStore(t)
+	store := SQLiteDatabase(t).Store(t)
 	open := claimed(t, store, claimPull())
 	plan := claimJob(open, uuid.NewString())
 	hook := claimJob(open, uuid.NewString())

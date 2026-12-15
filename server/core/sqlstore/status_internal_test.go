@@ -117,7 +117,7 @@ func TestDiscardedPlanInvalidatesOnlySelectedDurableSnapshot(t *testing.T) {
 }
 
 func TestReplanInvalidatesPlansAndKeepsPolicyApprovalsUntilUnlock(t *testing.T) {
-	s := conformanceStore(t)
+	s := SQLiteDatabase(t).Store(t)
 	p := claimed(t, s, claimPull())
 	publish := func(workspace string) (string, command.ProjectResult) {
 		t.Helper()

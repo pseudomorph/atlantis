@@ -123,7 +123,7 @@ func TestDerivedInputsProtectRunningConsumerRetention(t *testing.T) {
 }
 
 func TestSnapshotRetentionContinuesAfterPullTransactionFails(t *testing.T) {
-	s := conformanceStore(t)
+	s := SQLiteDatabase(t).Store(t)
 	prepare := func(number int) string {
 		p := claimPull()
 		p.Num = number
