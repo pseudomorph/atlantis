@@ -4,6 +4,7 @@
 package sqlstore
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -34,7 +35,7 @@ func TestServersSharePostgresSchema(t *testing.T) {
 	Ok(t, second.MarkPreviousExecutionsUncertain())
 	expired, err := second.ExpireClaims()
 	Ok(t, err)
-	Equals(t, 0, expired)
+	Equals(t, 0, len(expired))
 	Equals(t, "active", storedClaim(t, second, p.ExecutionOwner()).State)
 	Ok(t, first.CheckClaim(p))
 	expectConflict := func(phase models.ExecutionPhase, uncertain bool) {
@@ -62,7 +63,7 @@ func TestServersSharePostgresSchema(t *testing.T) {
 	Equals(t, "active", storedClaim(t, second, p.ExecutionOwner()).State)
 	expired, err = second.ExpireClaims()
 	Ok(t, err)
-	Equals(t, 1, expired)
+	Equals(t, 1, len(expired))
 	Assert(t, first.CheckClaim(p) != nil, "expired claim still authorized its owner")
 	refreshed, err := first.RefreshClaimHeartbeats()
 	Ok(t, err)
@@ -150,6 +151,17 @@ func TestMaintenancePassRunsOnOneServer(t *testing.T) {
 	Assert(t, ran, "passes in different schemas share a lock")
 	close(release)
 	<-done
+}
+
+func TestMaintenancePassTimesOutWaitingForConnection(t *testing.T) {
+	store := PostgresDatabase(t).Store(t)
+	store.conn.SetMaxOpenConns(1)
+	conn, err := store.conn.Conn(context.Background())
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, conn.Close()) })
+
+	ran, err := store.RunMaintenance("cleanup", func() { t.Error("pass ran without a connection") })
+	Assert(t, !ran && errors.Is(err, context.DeadlineExceeded), "expected maintenance connection deadline, got %v", err)
 }
 
 // SQLite has one server, so every pass runs.

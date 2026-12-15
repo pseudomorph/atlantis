@@ -97,7 +97,9 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		live := claimed(t, s, claimPull())
 		stale := claimPull()
 		stale.Num++
-		stale = claimed(t, s, stale)
+		stale.URL = "https://git.example/team/infra/pulls/18"
+		stale.Execution = &models.Execution{Owner: uuid.NewString(), Command: "apply"}
+		Ok(t, s.AcquireClaim(stale, stale.ExecutionOwner()))
 		liveJob, staleJob := claimJob(live, uuid.NewString()), claimJob(stale, uuid.NewString())
 		Ok(t, s.StartJob(liveJob))
 		Ok(t, s.StartJob(staleJob))
@@ -106,7 +108,12 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 
 		expired, err := s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
+		Equals(t, stale.BaseRepo.FullName, expired[0].Repo)
+		Equals(t, stale.Num, expired[0].PullNumber)
+		Equals(t, stale.URL, expired[0].PullURL)
+		Equals(t, "apply", expired[0].Command)
+		Equals(t, "crashed-instance", expired[0].ServerInstanceID)
 
 		// The live claim keeps its state and its job keeps writing.
 		Ok(t, s.CheckClaim(live))
@@ -120,6 +127,7 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		got := storedClaim(t, s, stale.ExecutionOwner())
 		Equals(t, "uncertain", got.State)
 		Equals(t, "crashed-instance", got.ServerInstanceID)
+		Assert(t, expired[0].HeartbeatAt.Equal(got.HeartbeatAt), "logged heartbeat differs from the expired claim")
 		Assert(t, errors.Is(s.CheckClaim(stale), db.ErrExecutionClaimLost), "expired claim still authorizes writes")
 		stream, err = s.Log(staleJob.ID)
 		Ok(t, err)
@@ -140,7 +148,7 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		Equals(t, "uncertain", storedClaim(t, s, stale.ExecutionOwner()).State)
 		expired, err = s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 0, expired)
+		Equals(t, 0, len(expired))
 	})
 }
 
@@ -174,8 +182,8 @@ func TestLiveClaimIsNeverSwept(t *testing.T) {
 		}
 		go loop(func() error { _, err := s.RefreshClaimHeartbeats(); return err }, 20*time.Millisecond)
 		go loop(func() error {
-			n, err := s.ExpireClaims()
-			if err == nil && n != 0 {
+			expired, err := s.ExpireClaims()
+			if err == nil && len(expired) != 0 {
 				err = errors.New("sweep expired a live claim")
 			}
 			return err
@@ -243,7 +251,7 @@ func TestAPIRecoveryOfSweptClaim(t *testing.T) {
 		staleClaim(t, s, "original", "crashed-instance")
 		expired, err := s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
 
 		recovered, err := s.AcquireAPIJobUnlock(source.ID, "recovery", "api-token", true)
 		Ok(t, err)
@@ -324,7 +332,7 @@ func TestEndedWorkStopsRefreshingWhenClaimWritesFail(t *testing.T) {
 		Equals(t, int64(1), refreshed)
 		expired, err := store.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
 		Equals(t, "uncertain", storedClaim(t, store, first.Pull.ExecutionOwner()).State)
 		Ok(t, store.CheckClaim(second.Pull))
 	})

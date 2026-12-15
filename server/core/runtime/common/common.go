@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+
+	"github.com/runatlantis/atlantis/server/core/execenv"
 )
 
 // Looks for any argument in commandArgs that has been overridden by an entry in extra args and replaces them
@@ -72,9 +74,10 @@ func FileExists(path string) bool {
 }
 
 // returns true if the given file is tracked by git
-func IsFileTracked(cloneDir string, filename string) (bool, error) {
+func IsFileTracked(cloneDir string, filename string, excludedEnv ...string) (bool, error) {
 	cmd := exec.Command("git", "ls-files", filename)
 	cmd.Dir = cloneDir
+	execenv.Filter(excludedEnv).Set(cmd)
 
 	output, err := cmd.CombinedOutput()
 

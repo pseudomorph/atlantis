@@ -6,6 +6,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -23,6 +24,8 @@ import (
 // maintenance passes take. The second key hashes the schema and the pass name.
 // Migrations use the one-key form, so the two never collide.
 const advisoryLockClass int32 = 0x41544c53
+
+const maintenanceLockTimeout = 5 * time.Second
 
 // OpenPostgresServer opens PostgreSQL storage. Several servers may share one
 // schema; each needs its own data directory, which a file lock enforces.
@@ -114,12 +117,13 @@ func hashKey(name string) uint32 {
 // servers from repeating each other's work and VCS comments. Correctness does
 // not depend on it: the row-lock rule still governs every write a pass makes,
 // and a lock that ends with a lost connection lets two servers run one pass.
-func (s *Store) RunMaintenance(name string, pass func()) (bool, error) {
+func (s *Store) RunMaintenance(name string, pass func()) (ran bool, runErr error) {
 	if s.schema == "" {
 		pass()
 		return true, nil
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), maintenanceLockTimeout)
+	defer cancel()
 	conn, err := s.conn.Conn(ctx)
 	if err != nil {
 		return false, fmt.Errorf("reserving maintenance connection: %w", err)
@@ -127,17 +131,27 @@ func (s *Store) RunMaintenance(name string, pass func()) (bool, error) {
 	key := int32(hashKey(s.schema + "\x00" + name)) //nolint:gosec // G115: Preserve the hash bits in PostgreSQL's signed key.
 	var held bool
 	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, $2)", advisoryLockClass, key).Scan(&held); err != nil {
+		// The statement may have acquired the session lock before its response was lost.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		_ = conn.Close()
 		return false, fmt.Errorf("locking maintenance pass %q: %w", name, err)
 	}
+	cancel()
 	if !held {
 		return false, conn.Close()
 	}
 	defer func() {
+		unlockCtx, cancelUnlock := context.WithTimeout(context.Background(), maintenanceLockTimeout)
+		defer cancelUnlock()
 		var released bool
-		if err := conn.QueryRowContext(ctx, "SELECT pg_advisory_unlock($1, $2)", advisoryLockClass, key).Scan(&released); err != nil || !released {
+		unlockErr := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1, $2)", advisoryLockClass, key).Scan(&released)
+		if unlockErr != nil || !released {
 			// Discard the connection, which ends the session and its lock.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			if unlockErr == nil {
+				unlockErr = errors.New("advisory lock was not held")
+			}
+			runErr = fmt.Errorf("unlocking maintenance pass %q: %w", name, unlockErr)
 		}
 		_ = conn.Close()
 	}()

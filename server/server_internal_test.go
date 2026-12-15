@@ -208,6 +208,15 @@ func TestDurableStorageStartupOnPostgres(t *testing.T) {
 	Ok(t, previous.AcquireClaim(pull, pull.ExecutionOwner()))
 	Ok(t, previous.Close())
 	t.Setenv("ATLANTIS_TEST_STORAGE_DSN", dsn)
+	binDir := t.TempDir()
+	probeMarker := filepath.Join(binDir, "version-probed")
+	t.Setenv("ATLANTIS_TEST_PROBE_MARKER", probeMarker)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	Ok(t, os.WriteFile(filepath.Join(binDir, "terraform"), []byte(`#!/bin/sh
+test -z "${ATLANTIS_TEST_STORAGE_DSN+x}" || exit 1
+printf 'Terraform v1.2.3\n'
+touch "$ATLANTIS_TEST_PROBE_MARKER"
+`), 0700))
 	config := func(dataDir string) UserConfig {
 		return UserConfig{Experiments: []string{"durable-storage"}, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: "postgres", ConnectionStringEnv: "ATLANTIS_TEST_STORAGE_DSN"}}, DataDir: dataDir,
 			AllowCommands: "plan,apply", AtlantisURL: "http://example.com", GithubHostname: "github.com", GithubUser: "user"}
@@ -216,6 +225,8 @@ func TestDurableStorageStartupOnPostgres(t *testing.T) {
 	s, err := NewServer(config(dataDir), Config{AtlantisVersion: "test"})
 	Ok(t, err)
 	t.Cleanup(func() { Ok(t, s.closeDatabase(time.Second)); Ok(t, s.StatsCloser.Close()) })
+	_, err = os.Stat(probeMarker)
+	Ok(t, err)
 	other, err := NewServer(config(t.TempDir()), Config{AtlantisVersion: "test"})
 	Ok(t, err)
 	t.Cleanup(func() { Ok(t, other.closeDatabase(time.Second)); Ok(t, other.StatsCloser.Close()) })

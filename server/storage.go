@@ -108,6 +108,7 @@ type storageRuntime struct {
 	Jobs                *jobs.Service
 	Logs                *logs.Service
 	logs, planArtifacts time.Duration
+	sharedDatabase      bool
 }
 
 func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntime, error) {
@@ -148,14 +149,15 @@ func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntim
 	}
 	files := &artifacts.Service{Records: store, Blobs: blobs, WorkflowFiles: slices.Clone(config.Storage.WorkflowFiles)}
 	return &storageRuntime{
-		Store:         store,
-		Claims:        store,
-		Execution:     &events.ExecutionCoordinator{Store: store},
-		Artifacts:     files,
-		Jobs:          &jobs.Service{Store: store, Logs: journal},
-		Logs:          journal,
-		logs:          logRetention,
-		planArtifacts: planArtifacts,
+		Store:          store,
+		Claims:         store,
+		Execution:      &events.ExecutionCoordinator{Store: store},
+		Artifacts:      files,
+		Jobs:           &jobs.Service{Store: store, Logs: journal},
+		Logs:           journal,
+		logs:           logRetention,
+		planArtifacts:  planArtifacts,
+		sharedDatabase: config.Storage.Database.Type == "postgres",
 	}, nil
 }
 
@@ -165,16 +167,42 @@ func newStorageRuntime(store *sqlstore.Store, config UserConfig) (*storageRuntim
 // stopped. With PostgreSQL every server sweeps, which is how the claims of a
 // server that stopped become uncertain.
 func (s *storageRuntime) Heartbeat(logger logging.SimpleLogging) func() {
+	return runStorageHeartbeat(s.Store, s.sharedDatabase, time.Now, logger)
+}
+
+type claimHeartbeatStore interface {
+	RefreshClaimHeartbeats() (int64, error)
+	ExpireClaims() ([]sqlstore.ExpiredClaim, error)
+}
+
+func runStorageHeartbeat(store claimHeartbeatStore, sharedDatabase bool, clock func() time.Time, logger logging.SimpleLogging) func() {
+	var lastRefresh, sweepAfter time.Time
 	return func() {
-		if _, err := s.Store.RefreshClaimHeartbeats(); err != nil {
+		if _, err := store.RefreshClaimHeartbeats(); err != nil {
+			lastRefresh = time.Time{}
 			logger.Err("refreshing execution claim heartbeats: %v", err)
+			return
 		}
-		expired, err := s.Store.ExpireClaims()
+		now := clock()
+		if sharedDatabase {
+			// A new or reconnecting server gives peers time to renew their claims.
+			// A long gap also covers a process that missed heartbeat ticks.
+			if lastRefresh.IsZero() || now.Sub(lastRefresh) >= 2*sqlstore.ClaimHeartbeatInterval {
+				sweepAfter = now.Add(sqlstore.ClaimExpiry)
+			}
+			lastRefresh = now
+			if now.Before(sweepAfter) {
+				return
+			}
+		}
+		expired, err := store.ExpireClaims()
 		if err != nil {
 			logger.Err("sweeping expired execution claims: %v", err)
 		}
-		if expired > 0 {
-			logger.Warn("marked %d expired execution claims uncertain, verify stopped work and recover with unlock --confirm-stopped", expired)
+		for _, claim := range expired {
+			logger.With("repo", claim.Repo, "pull", claim.PullNumber, "pull-url", claim.PullURL,
+				"command", claim.Command, "previous-instance", claim.ServerInstanceID, "last-heartbeat", claim.HeartbeatAt).
+				Warn("marked expired execution claim uncertain, verify stopped work and recover with unlock --confirm-stopped")
 		}
 	}
 }
@@ -199,9 +227,12 @@ func (s *storageRuntime) Maintain(worker *events.PullClosedExecutor, logger logg
 
 func (s *storageRuntime) maintenancePass(name string, logger logging.SimpleLogging, pass func()) {
 	ran, err := s.Store.RunMaintenance(name, pass)
-	if err != nil {
+	switch {
+	case ran && err != nil:
+		logger.Err("%v", err)
+	case err != nil:
 		logger.Err("starting %s: %v", name, err)
-	} else if !ran {
+	case !ran:
 		logger.Debug("skipping %s, another server is running it", name)
 	}
 }

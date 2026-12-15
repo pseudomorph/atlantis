@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/logging"
 	"github.com/runatlantis/atlantis/server/utils"
@@ -25,6 +26,7 @@ type PendingPlanFinder interface {
 
 // DefaultPendingPlanFinder finds unapplied plans.
 type DefaultPendingPlanFinder struct {
+	ChildEnv          execenv.Filter
 	Log               logging.SimpleLogging
 	DataDir           string
 	LocalSharePlanDir string
@@ -130,7 +132,7 @@ func (p *DefaultPendingPlanFinder) findInGitWorkspaces(pullDir string) ([]Pendin
 
 		// Skip directories that are not workspace clone roots (e.g. stray
 		// directories left by external processes).
-		workspaceIsGitRoot, err := isGitWorkTreeRoot(repoDir)
+		workspaceIsGitRoot, err := p.isGitWorkTreeRoot(repoDir)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -142,6 +144,7 @@ func (p *DefaultPendingPlanFinder) findInGitWorkspaces(pullDir string) ([]Pendin
 		// them.
 		lsCmd := exec.Command("git", "ls-files", ".", "--others") // nolint: gosec
 		lsCmd.Dir = repoDir
+		p.ChildEnv.Set(lsCmd)
 		lsOut, err := lsCmd.CombinedOutput()
 		if err != nil {
 			return nil, nil, fmt.Errorf("running 'git ls-files . --others' in '%s' directory: %s: %w", repoDir, string(lsOut), err)
@@ -227,7 +230,7 @@ func (p *DefaultPendingPlanFinder) findInPlanStore(clonePullDir string, planPull
 			p.debug("skipping plan store workspace %q because clone path %q is not a directory", workspace, cloneRepoDir)
 			continue
 		}
-		workspaceIsGitRoot, err := isGitWorkTreeRoot(cloneRepoDir)
+		workspaceIsGitRoot, err := p.isGitWorkTreeRoot(cloneRepoDir)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -289,9 +292,10 @@ func workspaceRepoDir(absPullDir, workspace string) (string, error) {
 	return repoDir, nil
 }
 
-func isGitWorkTreeRoot(repoDir string) (bool, error) {
+func (p *DefaultPendingPlanFinder) isGitWorkTreeRoot(repoDir string) (bool, error) {
 	showPrefixCmd := exec.Command("git", "rev-parse", "--is-inside-work-tree", "--show-prefix") // nolint: gosec
 	showPrefixCmd.Dir = repoDir
+	p.ChildEnv.Set(showPrefixCmd)
 	showPrefixOut, err := showPrefixCmd.CombinedOutput()
 	if err != nil {
 		output := string(showPrefixOut)

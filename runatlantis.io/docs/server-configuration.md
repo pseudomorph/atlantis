@@ -75,7 +75,8 @@ working directories and, with filesystem artifacts, the artifact directory. The
 connection string is never written in the config file. Set exactly one of:
 
 - `connection_string_env`: the name of an environment variable that holds the
-  connection string.
+  connection string. Atlantis omits this variable from the environments of
+  Terraform and other commands it launches.
 - `connection_string_file`: the path of a file whose contents are the
   connection string, for example a mounted Kubernetes secret. Surrounding
   whitespace is ignored.

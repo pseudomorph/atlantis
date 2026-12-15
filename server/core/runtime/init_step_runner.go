@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/shlex"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 
 	version "github.com/hashicorp/go-version"
 	"github.com/runatlantis/atlantis/server/core/runtime/common"
@@ -21,6 +22,7 @@ import (
 
 // InitStep runs `terraform init`.
 type InitStepRunner struct {
+	ChildEnv              execenv.Filter
 	TerraformExecutor     TerraformExec
 	DefaultTFDistribution terraform.Distribution
 	DefaultTFVersion      *version.Version
@@ -38,7 +40,7 @@ func (i *InitStepRunner) Run(ctx command.ProjectContext, extraArgs []string, pat
 	execCtx.CommentArgs = nil
 	lockFileName := ".terraform.lock.hcl"
 	terraformLockfilePath := filepath.Join(path, lockFileName)
-	terraformLockFileTracked, err := common.IsFileTracked(path, lockFileName)
+	terraformLockFileTracked, err := common.IsFileTracked(path, lockFileName, i.ChildEnv...)
 	if err != nil {
 		ctx.Log.Warn("Error checking if %s is tracked in %s: %s", lockFileName, path, err)
 	}
@@ -89,6 +91,9 @@ func (i *InitStepRunner) Run(ctx command.ProjectContext, extraArgs []string, pat
 			return "", fmt.Errorf("automatic restored initialization requires Terraform >= 0.14")
 		}
 		effective := func(key string) string {
+			if i.ChildEnv.Excludes(key) {
+				return ""
+			}
 			if value, ok := envs[key]; ok {
 				return value
 			}

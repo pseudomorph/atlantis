@@ -194,6 +194,53 @@ func TestDurableHeartbeatRefreshesAndSweeps(t *testing.T) {
 	Ok(t, store.CheckClaim(pull))
 }
 
+func TestSharedHeartbeatGivesPeersTimeToRefreshAfterAnOutage(t *testing.T) {
+	store := &heartbeatTestStore{}
+	now := time.Now()
+	tick := runStorageHeartbeat(store, true, func() time.Time { return now }, logging.NewNoopLogger(t))
+	interval := sqlstore.ClaimHeartbeatInterval
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, 0, store.sweeps)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = errors.New("database unavailable")
+	now = now.Add(interval)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = nil
+	now = now.Add(sqlstore.ClaimExpiry)
+	previousRefreshes := store.refreshes
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, previousRefreshes+int(sqlstore.ClaimExpiry/interval), store.refreshes)
+	Equals(t, 1, store.sweeps)
+	tick()
+	Equals(t, 2, store.sweeps)
+}
+
+type heartbeatTestStore struct {
+	refreshErr error
+	refreshes  int
+	sweeps     int
+}
+
+func (s *heartbeatTestStore) RefreshClaimHeartbeats() (int64, error) {
+	s.refreshes++
+	return 0, s.refreshErr
+}
+
+func (s *heartbeatTestStore) ExpireClaims() ([]sqlstore.ExpiredClaim, error) {
+	s.sweeps++
+	return nil, nil
+}
+
 func TestSharedArtifactsWarning(t *testing.T) {
 	dataDir := t.TempDir()
 	shared := t.TempDir()

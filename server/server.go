@@ -31,6 +31,7 @@ import (
 	"github.com/go-playground/validator/v10"
 	"github.com/hashicorp/go-version"
 	"github.com/mitchellh/go-homedir"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	tally "github.com/uber-go/tally/v4"
 	prometheus "github.com/uber-go/tally/v4/prometheus"
 	"github.com/urfave/negroni/v3"
@@ -194,7 +195,11 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		return nil, err
 	}
 	ignoredDurableData := false
+	var childEnv execenv.Filter
 	if userConfig.Storage != nil {
+		if name := userConfig.Storage.Database.ConnectionStringEnv; name != "" {
+			childEnv = execenv.Filter{name}
+		}
 		userConfig.SharePlanDir = ""
 	} else if _, err := os.Stat(filepath.Join(userConfig.DataDir, "atlantis.sqlite")); err == nil {
 		ignoredDurableData = true
@@ -379,12 +384,12 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	if userConfig.WriteGitCreds {
 		if userConfig.GithubUser != "" {
-			if err := common.WriteGitCreds(userConfig.GithubUser, userConfig.GithubToken, userConfig.GithubHostname, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GithubUser, userConfig.GithubToken, userConfig.GithubHostname, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.GitlabUser != "" {
-			if err := common.WriteGitCreds(userConfig.GitlabUser, userConfig.GitlabToken, userConfig.GitlabHostname, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GitlabUser, userConfig.GitlabToken, userConfig.GitlabHostname, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
@@ -395,17 +400,17 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 			if bitbucketBaseURL == "https://api.bitbucket.org" {
 				bitbucketBaseURL = "bitbucket.org"
 			}
-			if err := common.WriteGitCreds(userConfig.BitbucketUser, userConfig.BitbucketToken, bitbucketBaseURL, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.BitbucketUser, userConfig.BitbucketToken, bitbucketBaseURL, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.AzureDevopsUser != "" {
-			if err := common.WriteGitCreds(userConfig.AzureDevopsUser, userConfig.AzureDevopsToken, "dev.azure.com", home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.AzureDevopsUser, userConfig.AzureDevopsToken, "dev.azure.com", home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.GiteaUser != "" {
-			if err := common.WriteGitCreds(userConfig.GiteaUser, userConfig.GiteaToken, userConfig.GiteaBaseURL, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GiteaUser, userConfig.GiteaToken, userConfig.GiteaBaseURL, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
@@ -504,7 +509,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		userConfig.TFDownloadURL,
 		userConfig.TFDownload,
 		userConfig.UseTFPluginCache,
-		projectCmdOutputHandler)
+		projectCmdOutputHandler,
+		childEnv...)
 	// The flag.Lookup call is to detect if we're running in a unit test. If we
 	// are, then we don't error out because we don't have/want terraform
 	// installed on our CI system where the unit tests run.
@@ -614,6 +620,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	workingDirLocker := events.NewDefaultWorkingDirLocker()
 
 	var workingDir events.WorkingDir = &events.FileWorkspace{
+		ChildEnv:          childEnv,
 		InstanceScoped:    storage.Store != nil,
 		DataDir:           userConfig.DataDir,
 		LocalSharePlanDir: userConfig.SharePlanDir,
@@ -638,7 +645,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 			GithubHostname: userConfig.GithubHostname,
 		}
 
-		githubAppTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, "x-access-token", home)
+		githubAppTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, "x-access-token", home, childEnv...)
 		tokenJd, err := githubAppTokenRotator.GenerateJob()
 		if err != nil {
 			return nil, fmt.Errorf("could not write credentials: %w", err)
@@ -647,7 +654,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	if userConfig.GithubUser != "" && userConfig.GithubTokenFile != "" && userConfig.WriteGitCreds {
-		githubTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, userConfig.GithubUser, home)
+		githubTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, userConfig.GithubUser, home, childEnv...)
 		tokenJd, err := githubTokenRotator.GenerateJob()
 		if err != nil {
 			return nil, fmt.Errorf("could not write credentials: %w", err)
@@ -724,11 +731,13 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	pendingPlanFinder := &events.DefaultPendingPlanFinder{
+		ChildEnv:          childEnv,
 		Log:               logger,
 		DataDir:           userConfig.DataDir,
 		LocalSharePlanDir: userConfig.SharePlanDir,
 	}
 	runStepRunner := &runtime.RunStepRunner{
+		ChildEnv:                childEnv,
 		TerraformExecutor:       terraformClient,
 		DefaultTFDistribution:   defaultTfDistribution,
 		DefaultTFVersion:        defaultTfVersion,
@@ -750,7 +759,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		GlobalCfg:        globalCfg,
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
-		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{Jobs: storage.Jobs,
+		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{Jobs: storage.Jobs, ChildEnv: childEnv,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -761,7 +770,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		GlobalCfg:        globalCfg,
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
-		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{Jobs: storage.Jobs,
+		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{Jobs: storage.Jobs, ChildEnv: childEnv,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -856,7 +865,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	policyCheckStepRunner, err := runtime.NewPolicyCheckStepRunner(
 		defaultTfDistribution,
 		defaultTfVersion,
-		policy.NewConfTestExecutorWorkflow(logger, binDir, &policy.ConfTestGoGetterVersionDownloader{}),
+		policy.NewConfTestExecutorWorkflow(logger, binDir, &policy.ConfTestGoGetterVersionDownloader{}, childEnv...),
 	)
 
 	if err != nil {
@@ -887,7 +896,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	projectCommandRunner := &events.DefaultProjectCommandRunner{
-		Jobs: storage.Jobs, Artifacts: storage.Artifacts,
+		ChildEnv: childEnv,
+		Jobs:     storage.Jobs, Artifacts: storage.Artifacts,
 		Execution:               storage.Execution,
 		VcsClient:               vcsClient,
 		VarFileAllowlistChecker: varFileAllowlistChecker,
@@ -895,6 +905,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		LockURLGenerator:        router,
 		Logger:                  logger,
 		InitStepRunner: &runtime.InitStepRunner{
+			ChildEnv:              childEnv,
 			TerraformExecutor:     terraformClient,
 			DefaultTFDistribution: defaultTfDistribution,
 			DefaultTFVersion:      defaultTfVersion,
@@ -1092,7 +1103,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		teamAllowlistChecker = &events.ExternalTeamAllowlistChecker{
 			Command:                     globalCfg.TeamAuthz.Command,
 			ExtraArgs:                   globalCfg.TeamAuthz.Args,
-			ExternalTeamAllowlistRunner: &runtime.DefaultExternalTeamAllowlistRunner{},
+			ExternalTeamAllowlistRunner: &runtime.DefaultExternalTeamAllowlistRunner{ChildEnv: childEnv},
 		}
 	} else if userConfig.GitlabUser != "" {
 		teamAllowlistChecker, err = command.NewTeamAllowlistChecker(userConfig.GitlabGroupAllowlist)
@@ -1174,6 +1185,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	apiController := &controllers.APIController{
+		ChildEnv:                        childEnv,
 		Execution:                       storage.Execution,
 		APISecret:                       []byte(userConfig.APISecret),
 		Locker:                          lockingClient,

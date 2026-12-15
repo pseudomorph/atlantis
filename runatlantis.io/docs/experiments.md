@@ -215,6 +215,11 @@ To remove one, stop it after it drains; a server shutting down finishes its
 running commands and keeps their claims alive until then. On Kubernetes, give
 each pod its own volume for `data-dir`, for example with a StatefulSet.
 
+Set [`terminationGracePeriodSeconds`](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#termination-of-pods)
+long enough for the longest expected command, including its workflow hooks, and
+allow time for shutdown. Atlantis also waits for any in-progress storage
+maintenance. The Kubernetes default is 30 seconds.
+
 If a server stops without draining, its claims stay active until their
 heartbeat expires, up to 2 minutes after the server stopped. Another server then
 marks them uncertain, and the pull requests they cover need the
@@ -302,7 +307,9 @@ storage for artifacts, is not part of this experiment yet.
   verified and recorded; a failed write keeps the journal. Readers keep their byte
   offsets across archival. A crash can lose output still in the flush buffer.
   Interrupted logs seal at their last committed byte without clearing the
-  execution claim. A log write failure fails the job.
+  execution claim. A log write failure fails the job. During an apply, Terraform
+  may have already changed infrastructure. Verify the apply outcome before
+  retrying.
 - Plans also capture the project's `.terraform.lock.hcl`. Custom workflow files
   or directories must be declared in `storage.workflow_files` to reach a later
   command. Snapshot bundles support regular files and directories;
@@ -343,9 +350,11 @@ storage for artifacts, is not part of this experiment yet.
   never transferred to another command; it needs the stopped-work recovery below.
   With SQLite, the data directory lock proves the earlier server exited, so
   startup makes every earlier claim uncertain and the sweep only finds claims
-  whose own refresh stopped. With PostgreSQL, startup leaves other claims alone,
-  because another server may still hold them; every server runs the sweep. These
-  intervals are fixed and not configurable.
+  whose own refresh stopped. With PostgreSQL, each server resumes refreshing its
+  own claims when the database is reachable. On startup or after a heartbeat
+  interruption, it waits two minutes before sweeping so peers can refresh.
+  Heartbeat database calls have deadlines so a stalled call can be retried.
+  These intervals are fixed.
 - Closing a PR cancels queued work and defers cleanup until active work stops.
   Reopening it accepts commands again once that cleanup finishes.
 - Commands report claim rejection on the PR. A rejected autoplan also fails the

@@ -304,7 +304,7 @@ func TestUpgradeFromJobLogs(t *testing.T) {
 		// without transferring it, and attested recovery records the unknown instance.
 		expired, err := s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
 		Equals(t, "uncertain", storedClaim(t, s, "stopped-owner").State)
 		stream, err := s.Log("old-running")
 		Ok(t, err)

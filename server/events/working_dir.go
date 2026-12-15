@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/moby/patternmatcher"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
@@ -87,6 +88,7 @@ type WorkingDir interface {
 
 // FileWorkspace implements WorkingDir with the file system.
 type FileWorkspace struct {
+	ChildEnv       execenv.Filter
 	InstanceScoped bool
 	DataDir        string
 	// LocalSharePlanDir is the root directory for local Terraform plan files.
@@ -307,6 +309,7 @@ func (w *FileWorkspace) recheckDiverged(logger logging.SimpleLogging, p models.P
 	for _, args := range cmds {
 		cmd := exec.Command(args[0], args[1:]...) // nolint: gosec
 		cmd.Dir = cloneDir
+		w.ChildEnv.Set(cmd)
 
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -396,6 +399,7 @@ func (w *FileWorkspace) hasDiverged(logger logging.SimpleLogging, cloneDir strin
 	logger.Debug("HasDiverged: running git fetch in %s", cloneDir)
 	cmd := exec.Command("git", "fetch")
 	cmd.Dir = cloneDir
+	w.ChildEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		logger.Warn("HasDiverged: fetching repo has failed: %s", string(output))
@@ -406,6 +410,7 @@ func (w *FileWorkspace) hasDiverged(logger logging.SimpleLogging, cloneDir strin
 	logger.Debug("HasDiverged: running git status --untracked-files=no")
 	statusUnoCmd := exec.Command("git", "status", "--untracked-files=no")
 	statusUnoCmd.Dir = cloneDir
+	w.ChildEnv.Set(statusUnoCmd)
 	outputStatusUno, err := statusUnoCmd.CombinedOutput()
 	if err != nil {
 		logger.Warn("getting repo status has failed: %s", string(outputStatusUno))
@@ -513,6 +518,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 	logger.Debug("GetDivergedFiles: running git fetch")
 	fetchCmd := exec.Command("git", "fetch")
 	fetchCmd.Dir = cloneDir
+	w.ChildEnv.Set(fetchCmd)
 	outputFetch, err := fetchCmd.CombinedOutput()
 	if err != nil {
 		return nil, divergedFilesCommandError("fetching repo", err, outputFetch)
@@ -524,6 +530,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 	logger.Debug("GetDivergedFiles: getting changed files in %s", revisionRange)
 	changedFilesCmd := exec.Command("git", "log", revisionRange, "--name-only", "--format=") //nolint:gosec // remoteRef is from pullRequest.BaseBranch, a controlled VCS branch name
 	changedFilesCmd.Dir = cloneDir
+	w.ChildEnv.Set(changedFilesCmd)
 	outputChangedFiles, err := changedFilesCmd.CombinedOutput()
 	if err != nil {
 		return nil, divergedFilesCommandError("getting changed files", err, outputChangedFiles)
@@ -543,6 +550,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 func (w *FileWorkspace) pullHeadRef(logger logging.SimpleLogging, cloneDir string) string {
 	headParentCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^2")
 	headParentCmd.Dir = cloneDir
+	w.ChildEnv.Set(headParentCmd)
 	output, err := headParentCmd.CombinedOutput()
 	if err == nil {
 		logger.Debug("GetDivergedFiles: using pull request head ref %q", strings.TrimSpace(string(output)))
@@ -649,6 +657,7 @@ func (w *FileWorkspace) isBranchAtTargetRef(logger logging.SimpleLogging, c wrap
 	}
 	revParseCmd := exec.Command("git", "rev-parse", pullHead) // #nosec
 	revParseCmd.Dir = c.dir
+	w.ChildEnv.Set(revParseCmd)
 	outputRevParseCmd, err := revParseCmd.CombinedOutput()
 	if err != nil {
 		return false, err
@@ -841,6 +850,7 @@ func (w *FileWorkspace) wrappedGit(logger logging.SimpleLogging, c wrappedGitCon
 		"GIT_AUTHOR_NAME=atlantis",
 		"GIT_COMMITTER_NAME=atlantis",
 	}...)
+	w.ChildEnv.Set(cmd)
 	cmdStr := w.sanitizeGitCredentials(strings.Join(cmd.Args, " "), c.pr.BaseRepo, c.head)
 	output, err := cmd.CombinedOutput()
 	sanitizedOutput := w.sanitizeGitCredentials(string(output), c.pr.BaseRepo, c.head)
@@ -1174,6 +1184,7 @@ func (w *FileWorkspace) GetGitUntrackedFiles(logger logging.SimpleLogging, r mod
 	logger.Debug("Checking for Git untracked files in directory: '%s'", workingDir)
 	cmd := exec.Command("git", "ls-files", "--others", "--exclude-standard")
 	cmd.Dir = workingDir
+	w.ChildEnv.Set(cmd)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
