@@ -213,6 +213,11 @@ started by custom steps, then have an authorized operator comment:
 atlantis unlock --confirm-stopped
 ```
 
+The stopped-work attestation uses the same permission as ordinary `unlock`.
+Restrict `unlock` to operators who can verify that execution has stopped.
+When team authorization has no rules, any commenter otherwise allowed to run
+commands on the PR can attest. A wildcard grant can also give broad access.
+
 This is an operator attestation, not automatic process detection. Recovery records
 its actor, previous owner, and timestamp; marks unfinished jobs interrupted; and
 acquires recovery ownership in one transaction. Unlock then releases the PR's
