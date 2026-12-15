@@ -10,11 +10,7 @@ import (
 
 // Collect purges snapshots retained past planArtifacts and orphaned bundles.
 func (s *Service) Collect(now time.Time, planArtifacts time.Duration) error {
-	rows, err := s.Records.ExpiredSnapshots(now, planArtifacts)
-	if err != nil {
-		return err
-	}
-	var result error
+	rows, result := s.Records.ExpiredSnapshots(now, planArtifacts)
 	for _, snapshot := range rows {
 		if e := s.Blobs.DeleteSnapshot(snapshot.JobID); e != nil {
 			result = errors.Join(result, e)

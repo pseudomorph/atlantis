@@ -109,3 +109,75 @@ func TestDiscardedPlanInvalidatesOnlySelectedDurableSnapshot(t *testing.T) {
 	Ok(t, err)
 	Assert(t, snapshot != nil, "discard should retain the immutable snapshot")
 }
+
+func TestReplanInvalidatesPlansAndKeepsPolicyApprovalsUntilUnlock(t *testing.T) {
+	s := conformanceStore(t)
+	p := claimed(t, s, claimPull())
+	publish := func(workspace string) (string, command.ProjectResult) {
+		t.Helper()
+		producer := claimJob(p, uuid.NewString())
+		producer.Workspace = workspace
+		Ok(t, s.StartJob(producer))
+		Ok(t, s.StartPlan(producer.ID))
+		snapshot := validSnapshot(producer.ID)
+		Ok(t, s.BeginSnapshot(snapshot))
+		Ok(t, s.CommitSnapshot(snapshot))
+		Ok(t, s.FinishJob(producer.ID, "succeeded", ""))
+		return producer.ID, command.ProjectResult{
+			Command: command.Plan, RepoRelDir: producer.Project.Path, ProjectName: producer.Project.ProjectName, Workspace: workspace,
+			ProjectCommandOutput: command.ProjectCommandOutput{PlanSuccess: &models.PlanSuccess{PlanHash: snapshot.SHA256}},
+		}
+	}
+
+	oldID, omitted := publish("staging")
+	_, selected := publish("default")
+	applied := command.ProjectResult{
+		Command: command.Apply, RepoRelDir: ".", Workspace: "production",
+		ProjectCommandOutput: command.ProjectCommandOutput{ApplySuccess: "Applied"},
+	}
+	_, err := s.UpdatePullWithResults(p, []command.ProjectResult{omitted, selected, applied})
+	Ok(t, err)
+	approval := selected
+	approval.Command = command.ApprovePolicies
+	approval.ProjectCommandOutput = command.ProjectCommandOutput{PolicyCheckResults: &models.PolicyCheckResults{
+		PolicySetResults: []models.PolicySetResult{{
+			PolicySetName:    "security",
+			ReqApprovalCount: 1,
+			Hashes:           []string{"finding-hash"},
+			Approvals:        []models.PolicySetApproval{{Approver: "reviewer", Hashes: []string{"finding-hash"}}},
+		}},
+	}}
+	approved, err := s.UpdatePullWithResults(p, []command.ProjectResult{approval})
+	Ok(t, err)
+	policyStatus := approved.Projects[1].PolicyStatus
+	Equals(t, 1, len(policyStatus))
+	Equals(t, 1, policyStatus[0].GetCurApprovals())
+
+	Ok(t, s.InvalidatePlans(p.BaseRepo, p.Num))
+	pending, err := s.PendingPlans(p.BaseRepo, p.Num)
+	Ok(t, err)
+	Equals(t, 0, len(pending))
+	snapshot, err := s.Snapshot(oldID)
+	Ok(t, err)
+	Assert(t, snapshot != nil, "discard should retain the immutable snapshot")
+
+	newID, replacement := publish("default")
+	status, err := s.UpdatePullWithResults(p, []command.ProjectResult{replacement})
+	Ok(t, err)
+	Equals(t, models.DiscardedPlanStatus, status.Projects[0].Status)
+	Equals(t, "", status.Projects[0].PlanHash)
+	Equals(t, models.PlannedPlanStatus, status.Projects[1].Status)
+	Equals(t, policyStatus, status.Projects[1].PolicyStatus)
+	Equals(t, models.AppliedPlanStatus, status.Projects[2].Status)
+	pending, err = s.PendingPlans(p.BaseRepo, p.Num)
+	Ok(t, err)
+	Equals(t, 1, len(pending))
+	Equals(t, newID, pending[0].ID)
+
+	_, err = s.UnlockByPullInRepo(p.BaseRepo, p.Num)
+	Ok(t, err)
+	unlocked, err := s.GetPullStatus(p)
+	Ok(t, err)
+	Equals(t, models.DiscardedPlanStatus, unlocked.Projects[1].Status)
+	Equals(t, 0, len(unlocked.Projects[1].PolicyStatus))
+}

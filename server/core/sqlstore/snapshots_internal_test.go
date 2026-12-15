@@ -115,3 +115,32 @@ func TestDerivedInputsProtectRunningConsumerRetention(t *testing.T) {
 	Equals(t, 1, len(expired))
 	Equals(t, producer.ID, expired[0].JobID)
 }
+
+func TestSnapshotRetentionContinuesAfterPullTransactionFails(t *testing.T) {
+	s := conformanceStore(t)
+	prepare := func(number int) string {
+		p := claimPull()
+		p.Num = number
+		p = claimed(t, s, p)
+		plan := readyLifecyclePlan(t, s, p)
+		Ok(t, s.ClosePull(p))
+		Ok(t, s.ReleaseClaim(p))
+		return plan.ID
+	}
+	blocked := prepare(17)
+	eligible := prepare(18)
+	Ok(t, s.db.Exec(`CREATE TRIGGER fail_snapshot_retention BEFORE UPDATE OF deleted ON plan_snapshots
+		WHEN NEW.job_id IN (SELECT jobs.id FROM jobs JOIN pulls ON pulls.id = jobs.pull_id WHERE pulls.number = 17)
+		BEGIN SELECT RAISE(ABORT, 'snapshot retention failed'); END`).Error)
+
+	expired, err := s.ExpiredSnapshots(time.Now(), 0)
+	ErrContains(t, "snapshot retention failed", err)
+	Equals(t, 1, len(expired))
+	Equals(t, eligible, expired[0].JobID)
+	Ok(t, s.MarkSnapshotPurged(eligible))
+	Ok(t, s.db.Exec("DROP TRIGGER fail_snapshot_retention").Error)
+	expired, err = s.ExpiredSnapshots(time.Now(), 0)
+	Ok(t, err)
+	Equals(t, 1, len(expired))
+	Equals(t, blocked, expired[0].JobID)
+}

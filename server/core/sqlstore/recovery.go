@@ -101,7 +101,7 @@ func acquireRecovery(tx *gorm.DB, pullID, owner, actor string, confirmed bool, s
 		if err := tx.Table("jobs").Where("pull_id = ? AND state = ?", pullID, "running").Updates(map[string]any{"state": "interrupted", "error": "operator reconciled stopped execution", "finished_at": now}).Error; err != nil {
 			return err
 		}
-		if err := discardPullPlans(tx, pullID); err != nil {
+		if err := discardPullPlans(tx, pullID, true); err != nil {
 			return err
 		}
 	} else {

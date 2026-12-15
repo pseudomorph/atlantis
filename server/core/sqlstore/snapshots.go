@@ -125,80 +125,67 @@ func (s *Store) InputSnapshot(id string) (*models.PlanSnapshot, error) {
 	return &result, err
 }
 
+// expiringSnapshots selects work before taking pull locks and rechecks the same
+// conditions while holding the producer's pull lock.
+func expiringSnapshots(database *gorm.DB, cutoff time.Time) *gorm.DB {
+	return database.Model(&planSnapshot{}).
+		Joins("JOIN jobs AS producer ON producer.id = plan_snapshots.job_id").
+		Where("plan_snapshots.purged = ? AND producer.state <> ?", false, "running").
+		Where("(plan_snapshots.deleted = ? OR plan_snapshots.unreferenced_at IS NULL OR plan_snapshots.unreferenced_at <= ?)", true, cutoff).
+		Where("NOT EXISTS (SELECT 1 FROM execution_claims WHERE pull_id = producer.pull_id)").
+		Where("NOT EXISTS (SELECT 1 FROM pending_plans WHERE job_id = producer.id)").
+		Where("(NOT plan_snapshots.ready OR NOT EXISTS (SELECT 1 FROM plan_bindings JOIN jobs AS consumer ON consumer.id = plan_bindings.job_id WHERE plan_bindings.plan_job_id = producer.id AND consumer.state = ?))", "running")
+}
+
 // ExpiredSnapshots preserves selected plans and every running or uncertain consumer.
 func (s *Store) ExpiredSnapshots(now time.Time, ttl time.Duration) ([]models.PlanSnapshot, error) {
 	now = databaseTime(now)
-	var out []models.PlanSnapshot
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var ids []string
-		if err := tx.Model(&planSnapshot{}).Where("purged = ?", false).Order("job_id").Pluck("job_id", &ids).Error; err != nil {
-			return err
-		}
-		// Lock each producer's pull in job ID order, then read the job and snapshot
-		// under that lock so claims, consumers and publication cannot change.
-		for _, id := range ids {
-			var j job
-			if err := tx.Where("id = ?", id).Take(&j).Error; err != nil {
+	cutoff := now.Add(-ttl)
+	var pulls []string
+	if err := expiringSnapshots(s.db, cutoff).Distinct("producer.pull_id").Order("producer.pull_id").Pluck("producer.pull_id", &pulls).Error; err != nil {
+		return nil, err
+	}
+	var expired []models.PlanSnapshot
+	var failures error
+	for _, pullID := range pulls {
+		var marked []models.PlanSnapshot
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			if _, err := lockPull(tx, pullID); err != nil {
 				return err
 			}
-			if _, err := lockPull(tx, j.PullID); err != nil {
+			var eligible []planSnapshot
+			if err := expiringSnapshots(tx, cutoff).Where("producer.pull_id = ?", pullID).Order("plan_snapshots.job_id").Find(&eligible).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("id = ?", id).Take(&j).Error; err != nil {
-				return err
-			}
-			var a planSnapshot
-			err := tx.Where("job_id = ? AND purged = ?", id, false).Take(&a).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			var protected int64
-			if err := tx.Model(&executionClaim{}).Where("pull_id = ?", j.PullID).Count(&protected).Error; err != nil {
-				return err
-			}
-			if protected != 0 || j.State == "running" {
-				continue
-			}
-			if err := tx.Model(&pendingPlan{}).Where("job_id = ?", j.ID).Count(&protected).Error; err != nil {
-				return err
-			}
-			if protected != 0 {
-				continue
-			}
-			if a.Ready {
-				if err := tx.Model(&job{}).Joins("JOIN plan_bindings ON plan_bindings.job_id = jobs.id").Where("plan_bindings.plan_job_id = ? AND jobs.state = ?", j.ID, "running").Count(&protected).Error; err != nil {
-					return err
-				}
-				if protected != 0 {
-					continue
-				}
-			}
-			if !a.Deleted {
-				if a.UnreferencedAt == nil {
-					a.UnreferencedAt = &now
-					if err := tx.Model(&planSnapshot{}).Where("job_id = ?", a.JobID).Update("unreferenced_at", now).Error; err != nil {
+			for _, snapshot := range eligible {
+				if !snapshot.Deleted {
+					deleteNow := snapshot.UnreferencedAt != nil || ttl <= 0
+					updates := map[string]any{"deleted": deleteNow}
+					if snapshot.UnreferencedAt == nil {
+						updates["unreferenced_at"] = now
+					}
+					if err := tx.Model(&planSnapshot{}).Where("job_id = ?", snapshot.JobID).Updates(updates).Error; err != nil {
 						return err
 					}
+					if !deleteNow {
+						continue
+					}
 				}
-				if now.Before(a.UnreferencedAt.Add(ttl)) {
-					continue
-				}
-				if err := tx.Model(&planSnapshot{}).Where("job_id = ?", a.JobID).Update("deleted", true).Error; err != nil {
+				decoded, err := decodeSnapshot(snapshot)
+				if err != nil {
 					return err
 				}
+				marked = append(marked, decoded)
 			}
-			decoded, err := decodeSnapshot(a)
-			if err != nil {
-				return err
-			}
-			out = append(out, decoded)
+			return nil
+		})
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("expiring snapshots for pull %q: %w", pullID, err))
+			continue
 		}
-		return nil
-	})
-	return out, err
+		expired = append(expired, marked...)
+	}
+	return expired, failures
 }
 
 func (s *Store) MarkSnapshotPurged(id string) error {

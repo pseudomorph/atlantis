@@ -197,7 +197,7 @@ func (s *Store) UnlockByPullInRepo(repo models.Repo, number int) ([]models.Proje
 		if err != nil {
 			return err
 		}
-		if err := discardPullPlans(tx, row.ID); err != nil {
+		if err := discardPullPlans(tx, row.ID, true); err != nil {
 			return err
 		}
 		return tx.Where("pull_id = ?", row.ID).Delete(&lock{}).Error

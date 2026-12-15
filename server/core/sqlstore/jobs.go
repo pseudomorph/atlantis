@@ -270,16 +270,25 @@ func (s *Store) InvalidatePlans(repo models.Repo, number int) error {
 		if err := s.guardRemoval(tx, p); err != nil {
 			return err
 		}
-		return tx.Where("pull_id IN (?)", pullIDs(tx, repo, number)).Delete(&pendingPlan{}).Error
+		var row pull
+		if err := tx.Select("id").Where("id IN (?)", pullIDs(tx, repo, number)).Take(&row).Error; err != nil {
+			return err
+		}
+		// The next policy check re-evaluates existing approvals against its findings.
+		return discardPullPlans(tx, row.ID, false)
 	})
 }
 
 // discardPullPlans records the explicit discard even for projects that have
 // already lost their pending plan or no longer hold a project lock.
-func discardPullPlans(tx *gorm.DB, pullID string) error {
+func discardPullPlans(tx *gorm.DB, pullID string, clearPolicyApprovals bool) error {
+	updates := map[string]any{"status": models.DiscardedPlanStatus, "plan_hash": ""}
+	if clearPolicyApprovals {
+		updates["policies"] = nil
+	}
 	if err := tx.Model(&projectStatus{}).
 		Where("pull_id = ? AND status <> ?", pullID, models.AppliedPlanStatus).
-		Updates(map[string]any{"status": models.DiscardedPlanStatus, "plan_hash": "", "policies": nil}).Error; err != nil {
+		Updates(updates).Error; err != nil {
 		return err
 	}
 	return tx.Where("pull_id = ?", pullID).Delete(&pendingPlan{}).Error

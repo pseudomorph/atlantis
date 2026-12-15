@@ -12,6 +12,7 @@ import (
 
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/locking"
+	"github.com/runatlantis/atlantis/server/core/planstore"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
@@ -418,6 +419,41 @@ func TestPlanCommandRunner_DiscardFailedAutomergePlans(t *testing.T) {
 	}
 }
 
+func TestPlanCommandRunner_DiscardsDurableInventoryWithoutLocalPlans(t *testing.T) {
+	pull := models.PullRequest{BaseRepo: models.Repo{FullName: "owner/repo"}, Num: 1}
+	pull.BaseRepo.Execution = &models.Execution{Owner: "plan-owner"}
+	store := &recordingPlanInvalidationStore{}
+	runner := &PlanCommandRunner{
+		PlanStore:         store,
+		workingDir:        &planCleanupWorkingDir{pullDir: t.TempDir()},
+		pendingPlanFinder: &recordingPendingPlanFinder{},
+	}
+	ctx := &command.Context{Log: logging.NewNoopLogger(t), Pull: pull}
+	project := command.ProjectContext{RepoLocksMode: valid.RepoLocksOnApplyMode}
+	if err := runner.deletePlansAndPlanLocks(ctx, []command.ProjectContext{project}); err != nil {
+		t.Fatal(err)
+	}
+	if store.repo != pull.BaseRepo || store.pullNum != pull.Num {
+		t.Fatalf("durable inventory was not invalidated for pull %d", pull.Num)
+	}
+}
+
+type recordingPlanInvalidationStore struct {
+	runtime.PlanStore
+	planstore.RepoScopedPlanStore
+	repo    models.Repo
+	pullNum int
+}
+
+func (s *recordingPlanInvalidationStore) PendingPlans(models.Repo, int) ([]models.Job, error) {
+	return nil, nil
+}
+
+func (s *recordingPlanInvalidationStore) DeleteForPullInRepo(repo models.Repo, pullNum int) error {
+	s.repo, s.pullNum = repo, pullNum
+	return nil
+}
+
 func testDiscardFailedAutomergePlans(t *testing.T, durable bool) {
 	t.Helper()
 	repo := models.Repo{FullName: "owner/repo"}
@@ -426,7 +462,7 @@ func testDiscardFailedAutomergePlans(t *testing.T, durable bool) {
 		pull.Execution = &models.Execution{Owner: "test-run"}
 	}
 	pullDir := t.TempDir()
-	selected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "default", ProjectName: "app"}
+	selected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "default", ProjectName: "app", RepoLocksMode: valid.RepoLocksOnApplyMode}
 	unselected := command.ProjectContext{BaseRepo: repo, RepoRelDir: ".", Workspace: "staging", ProjectName: "app"}
 	plans := pendingPlansForProjectCmds(pullDir, []command.ProjectContext{selected, unselected})
 	selectedPath := filepath.Join(pullDir, runtime.GetPlanFilename(selected.Workspace, selected.ProjectName))
@@ -446,14 +482,14 @@ func testDiscardFailedAutomergePlans(t *testing.T, durable bool) {
 		Command: command.Plan, RepoRelDir: ".", Workspace: selected.Workspace, ProjectName: selected.ProjectName,
 		ProjectCommandOutput: command.ProjectCommandOutput{PlanSuccess: &models.PlanSuccess{PlanHash: "selected-hash"}},
 	}}}
-	runner.discardFailedAutomergePlans(ctx, &CommentCommand{ProjectName: "app"}, []command.ProjectContext{selected}, &result)
+	runner.discardFailedAutomergePlans(ctx, []command.ProjectContext{selected}, &result)
 	if _, err := os.Stat(selectedPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("selected plan should be gone, got %v", err)
 	}
 	_, err := os.Stat(unselectedPath)
 	if !durable {
 		if !result.PlansDeleted || !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("legacy targeted failure should delete every plan, got %+v, %v", result, err)
+			t.Fatalf("legacy automerge failure should delete every plan, got %+v, %v", result, err)
 		}
 		return
 	}
