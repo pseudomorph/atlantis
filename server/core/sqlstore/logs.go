@@ -174,43 +174,54 @@ func anchorLogRetention(tx *gorm.DB, pullID string) error {
  WHERE retention_started_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE pull_id = ?)`, pullID, pullID).Error
 }
 
+func expiringLogs(database *gorm.DB, cutoff time.Time) *gorm.DB {
+	return database.Model(&logStream{}).
+		Joins("JOIN jobs AS producer ON producer.id = job_logs.job_id").
+		Where("job_logs.purged_at IS NULL AND job_logs.sealed_at IS NOT NULL AND producer.state <> ?", "running").
+		Where("(job_logs.deleted_at IS NOT NULL OR job_logs.retention_started_at <= ?)", cutoff).
+		Where("NOT EXISTS (SELECT 1 FROM execution_claims WHERE pull_id = producer.pull_id)")
+}
+
 func (s *Store) ExpiredLogs(now time.Time, retention time.Duration) ([]models.LogStream, error) {
+	now = databaseTime(now)
+	cutoff := now.Add(-retention)
+	var pulls []string
+	if err := expiringLogs(s.db, cutoff).Distinct("producer.pull_id").Order("producer.pull_id").Pluck("producer.pull_id", &pulls).Error; err != nil {
+		return nil, err
+	}
 	var expired []models.LogStream
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var streams []logStream
-		if err := tx.Where("purged_at IS NULL").Find(&streams).Error; err != nil {
-			return err
-		}
-		for _, stream := range streams {
-			var owner job
-			if err := tx.Where("id = ?", stream.JobID).Take(&owner).Error; err != nil {
+	var failures error
+	for _, pullID := range pulls {
+		var marked []models.LogStream
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			if _, err := lockPull(tx, pullID); err != nil {
 				return err
 			}
-			var active int64
-			if err := tx.Model(&executionClaim{}).Where("pull_id = ?", owner.PullID).Count(&active).Error; err != nil {
+			var streams []logStream
+			if err := expiringLogs(tx, cutoff).Where("producer.pull_id = ?", pullID).Order("job_logs.job_id").Find(&streams).Error; err != nil {
 				return err
 			}
-			if active != 0 || owner.State == "running" || stream.SealedAt == nil {
-				continue
+			for _, stream := range streams {
+				if stream.DeletedAt == nil {
+					if err := tx.Model(&logStream{}).Where("job_id = ?", stream.JobID).Update("deleted_at", now).Error; err != nil {
+						return err
+					}
+					if err := tx.Where("job_id = ?", stream.JobID).Delete(&logChunk{}).Error; err != nil {
+						return err
+					}
+					stream.DeletedAt = &now
+				}
+				marked = append(marked, stream.LogStream)
 			}
-			if stream.DeletedAt == nil {
-				if stream.RetentionStartedAt == nil || now.Before(stream.RetentionStartedAt.Add(retention)) {
-					continue
-				}
-				if err := tx.Model(&logStream{}).Where("job_id = ?", stream.JobID).Update("deleted_at", databaseTime(now)).Error; err != nil {
-					return err
-				}
-				if err := tx.Where("job_id = ?", stream.JobID).Delete(&logChunk{}).Error; err != nil {
-					return err
-				}
-				deleted := databaseTime(now)
-				stream.DeletedAt = &deleted
-			}
-			expired = append(expired, stream.LogStream)
+			return nil
+		})
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("expiring logs for pull %q: %w", pullID, err))
+			continue
 		}
-		return nil
-	})
-	return expired, err
+		expired = append(expired, marked...)
+	}
+	return expired, failures
 }
 
 func (s *Store) MarkLogPurged(id string) error {

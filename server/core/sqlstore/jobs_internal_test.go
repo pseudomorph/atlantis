@@ -11,6 +11,43 @@ import (
 	. "github.com/runatlantis/atlantis/testing"
 )
 
+func TestOpenPullJobsListsVisibleJobsAndHooks(t *testing.T) {
+	store := conformanceStore(t)
+	open := claimed(t, store, claimPull())
+	plan := claimJob(open, uuid.NewString())
+	hook := claimJob(open, uuid.NewString())
+	hook.Kind = models.WorkflowHookJob
+	private := claimJob(open, uuid.NewString())
+	private.Private = true
+
+	closed := claimPull()
+	closed.Num++
+	closed = claimed(t, store, closed)
+	closedJob := claimJob(closed, uuid.NewString())
+	for _, job := range []models.Job{plan, hook, private, closedJob} {
+		Ok(t, store.StartJob(job))
+		Ok(t, store.FinishJob(job.ID, "succeeded", ""))
+	}
+	Ok(t, store.ReleaseClaim(closed))
+	Ok(t, store.ClosePull(closed))
+
+	rows, err := store.OpenPullJobs()
+	Ok(t, err)
+	byID := make(map[string]models.JobSummary, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = row
+	}
+	Equals(t, 2, len(byID))
+	Equals(t, open.Num, byID[plan.ID].PullNumber)
+	Equals(t, open.BaseRepo.FullName, byID[plan.ID].RepoFullName)
+	Equals(t, plan.Workspace, byID[plan.ID].Workspace)
+	Equals(t, open.Num, byID[hook.ID].PullNumber)
+	Equals(t, "", byID[hook.ID].Path)
+	history, err := store.Job(closedJob.ID)
+	Ok(t, err)
+	Assert(t, history != nil, "closed PR job should still be available by ID")
+}
+
 func TestWorkflowHooksHaveNoProject(t *testing.T) {
 	s := conformanceStore(t)
 	p := claimPull()

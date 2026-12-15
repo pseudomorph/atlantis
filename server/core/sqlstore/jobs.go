@@ -236,6 +236,24 @@ func (s *Store) Jobs() ([]models.Job, error) {
 	})
 	return result, err
 }
+
+// OpenPullJobs lists visible jobs on open PRs, including hooks without a project.
+func (s *Store) OpenPullJobs() ([]models.JobSummary, error) {
+	var jobs []models.JobSummary
+	err := s.db.Table("jobs").
+		Select(`jobs.id, jobs.command, jobs.started_at, pulls.number AS pull_number,
+			repositories.full_name AS repo_full_name,
+			COALESCE(projects.name, '') AS project_name,
+			COALESCE(projects.directory, '') AS path,
+			COALESCE(projects.workspace, '') AS workspace`).
+		Joins("JOIN pulls ON pulls.id = jobs.pull_id").
+		Joins("JOIN repositories ON repositories.id = jobs.repository_id").
+		Joins("LEFT JOIN projects ON projects.id = jobs.project_id").
+		Where("jobs.private = ? AND pulls.closed = ? AND pulls.number > 0", false, false).
+		Order("jobs.started_at DESC, jobs.id").
+		Scan(&jobs).Error
+	return jobs, err
+}
 func (s *Store) artifactJob(tx *gorm.DB, id string) (job, error) {
 	return s.lockedJob(tx, "id = ? AND state = ?", id, "running")
 }

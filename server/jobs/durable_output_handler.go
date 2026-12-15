@@ -134,13 +134,14 @@ func (h *DurableOutputHandler) Deregister(_ string, receiver chan string) {
 	}
 }
 func (h *DurableOutputHandler) GetPullToJobMapping() []PullInfoWithJobIDs {
-	rows, err := h.Service.Store.Jobs()
+	rows, err := h.Service.Store.OpenPullJobs()
 	if err != nil {
 		return nil
 	}
 	groups := map[PullInfo][]JobIDInfo{}
 	for _, j := range rows {
-		p := PullInfo{PullNum: j.Pull.Num, Repo: j.Pull.BaseRepo.Name, RepoFullName: j.Pull.BaseRepo.FullName, ProjectName: j.Project.ProjectName, Path: j.Project.Path, Workspace: j.Workspace}
+		_, repo := models.SplitRepoFullName(j.RepoFullName)
+		p := PullInfo{PullNum: j.PullNumber, Repo: repo, RepoFullName: j.RepoFullName, ProjectName: j.ProjectName, Path: j.Path, Workspace: j.Workspace}
 		groups[p] = append(groups[p], JobIDInfo{JobID: j.ID, Time: j.StartedAt, JobStep: j.Command})
 	}
 	var result []PullInfoWithJobIDs

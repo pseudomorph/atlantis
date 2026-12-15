@@ -37,6 +37,13 @@ type Job struct {
 	FinishedAt       *time.Time
 }
 
+// JobSummary is the information needed to link to a job from the home page.
+type JobSummary struct {
+	ID, Command, RepoFullName, ProjectName, Path, Workspace string
+	PullNumber                                              int
+	StartedAt                                               time.Time
+}
+
 // JobStep preserves workflow order without persisting commands or argument values.
 type JobStep struct {
 	Name         string `json:"name"`

@@ -187,11 +187,7 @@ func (s *Service) ArchiveSealed() error {
 func (s *Service) Collect(now time.Time, retention time.Duration) error {
 	s.maintenance.Lock()
 	defer s.maintenance.Unlock()
-	streams, err := s.Records.ExpiredLogs(now, retention)
-	if err != nil {
-		return err
-	}
-	var failures error
+	streams, failures := s.Records.ExpiredLogs(now, retention)
 	for _, stream := range streams {
 		var err error
 		if s.Archive != nil {
