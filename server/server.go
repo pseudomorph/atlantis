@@ -40,6 +40,7 @@ import (
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/core/drift"
+
 	"github.com/runatlantis/atlantis/server/core/redis"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
 	"github.com/runatlantis/atlantis/server/core/terraform/tfclient"
@@ -132,6 +133,7 @@ type Server struct {
 	Experiments                    []string
 	database                       db.Database
 	artifactStore                  artifacts.SnapshotBackend
+	jobService                     *jobs.Service
 	storageMaintenance             func()
 	storageCancel                  context.CancelFunc
 	storageDone                    chan struct{}
@@ -468,7 +470,9 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	var projectCmdOutputHandler jobs.ProjectCommandOutputHandler
 
-	if userConfig.TFEToken != "" && !userConfig.TFELocalExecutionMode {
+	if userConfig.Storage != nil {
+		projectCmdOutputHandler = &jobs.DurableOutputHandler{Logger: logger}
+	} else if userConfig.TFEToken != "" && !userConfig.TFELocalExecutionMode {
 		// When TFE is enabled and using remote execution mode log streaming is not necessary.
 		projectCmdOutputHandler = &jobs.NoopProjectOutputHandler{}
 	} else {
@@ -591,6 +595,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		execution, jobService, artifactService = storage.Execution, storage.Jobs, storage.Artifacts
 		artifactStore = artifactService.Blobs
 		storageMaintenance = storage.Maintain(logger)
+		projectCmdOutputHandler.(*jobs.DurableOutputHandler).Service = jobService
 		commitStatusUpdater.ClaimCheck = durableStore.CheckClaim
 	}
 	noOpLocker := locking.NewNoOpLocker()
@@ -747,7 +752,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		GlobalCfg:        globalCfg,
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
-		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{
+		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{Jobs: jobService,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -758,7 +763,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		GlobalCfg:        globalCfg,
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
-		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{
+		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{Jobs: jobService,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -1277,6 +1282,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		Experiments:                    slices.Clone(userConfig.Experiments),
 		database:                       database,
 		artifactStore:                  artifactStore,
+		jobService:                     jobService,
 		storageMaintenance:             storageMaintenance,
 	}
 
@@ -1477,7 +1483,11 @@ func (s *Server) closeDatabase(timeout time.Duration) error {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- s.database.Close()
+		var outputErr error
+		if s.jobService != nil {
+			outputErr = s.jobService.Close()
+		}
+		done <- errors.Join(outputErr, s.database.Close())
 	}()
 	select {
 	case err := <-done:
