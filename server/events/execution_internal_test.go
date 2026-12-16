@@ -6,10 +6,13 @@ package events
 import (
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 
 	"github.com/google/uuid"
+	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/core/runtime"
@@ -106,6 +109,61 @@ func TestDurableRunnerRecordsJobBeforeWorkAndReturnsID(t *testing.T) {
 	})
 	Ok(t, result.Error)
 	Equals(t, ctx.JobID, result.JobID)
+}
+
+func TestDurableRunnerPublishesPendingPlan(t *testing.T) {
+	db, err := sqlstore.OpenServer(t.TempDir())
+	Ok(t, err)
+	defer db.Close()
+	blobs, err := artifacts.NewFilesystem(t.TempDir())
+	Ok(t, err)
+	defer blobs.Close()
+	files := &artifacts.Service{Records: db, Blobs: artifacts.ObjectSnapshots{Store: blobs}}
+	runner := &DefaultProjectCommandRunner{Jobs: &jobs.Service{Store: db}, Artifacts: files, Execution: &ExecutionCoordinator{Store: db}}
+	repo := models.Repo{FullName: "org/repo", VCSHost: models.VCSHost{Hostname: "git.example"}}
+	ctx := command.ProjectContext{ArtifactRoot: t.TempDir(), JobID: uuid.NewString(), BaseRepo: repo, Pull: models.PullRequest{BaseRepo: repo, Num: 1, HeadCommit: "abc"}, RepoRelDir: ".", Workspace: "default"}
+	file := filepath.Join(ctx.ArtifactRoot, "plan")
+	Ok(t, os.WriteFile(file, []byte("plan"), 0600))
+	ctx.Pull.Execution = &models.Execution{ID: uuid.NewString()}
+	Ok(t, db.AcquireClaim(ctx.Pull, ctx.Pull.ExecutionID(), "plan"))
+	result := runner.withDurableJob(ctx, command.Plan, func(actual command.ProjectContext) command.ProjectCommandOutput {
+		Ok(t, db.StartPlan(actual.JobID))
+		Ok(t, files.SnapshotPlan(actual, actual.ArtifactRoot, file))
+		return command.ProjectCommandOutput{PlanSuccess: &models.PlanSuccess{}}
+	})
+	Ok(t, result.Error)
+	pending, err := db.PendingPlans(repo, 1)
+	Ok(t, err)
+	Equals(t, 1, len(pending))
+}
+
+func TestDurablePlanDoesNotRepublishOldFiles(t *testing.T) {
+	db, err := sqlstore.OpenServer(t.TempDir())
+	Ok(t, err)
+	defer db.Close()
+	blobs, err := artifacts.NewFilesystem(t.TempDir())
+	Ok(t, err)
+	defer blobs.Close()
+	files := &artifacts.Service{Records: db, Blobs: artifacts.ObjectSnapshots{Store: blobs}}
+	service := &jobs.Service{Store: db}
+	repo := models.Repo{FullName: "org/repo"}
+	ctx := command.ProjectContext{ArtifactRoot: t.TempDir(), JobID: uuid.NewString(), CommandName: command.Plan, BaseRepo: repo, Pull: models.PullRequest{BaseRepo: repo, Num: 1}, RepoRelDir: ".", Workspace: "default"}
+	ctx.Pull.Execution = &models.Execution{ID: uuid.NewString()}
+	Ok(t, db.AcquireClaim(ctx.Pull, ctx.Pull.ExecutionID(), "plan"))
+	Ok(t, service.Begin(ctx))
+	dir := ctx.ArtifactRoot
+	Ok(t, os.WriteFile(filepath.Join(dir, "default.tfplan"), []byte("stale plan"), 0600))
+	Ok(t, os.WriteFile(filepath.Join(dir, "default.json"), []byte("stale show"), 0600))
+	runner := &DefaultProjectCommandRunner{Jobs: service, Artifacts: files, Execution: &ExecutionCoordinator{Store: db}, WorkingDir: durableRunnerWorkingDir{}}
+	_, err = runner.runSteps(nil, ctx, dir)
+	ErrContains(t, "no recoverable output", err)
+	Ok(t, service.Finish(ctx, command.ProjectCommandOutput{Error: err}))
+	pending, err := db.PendingPlans(repo, 1)
+	Ok(t, err)
+	Equals(t, 0, len(pending))
+	records, err := db.Snapshot(ctx.JobID)
+	Ok(t, err)
+	Assert(t, records == nil, "stale files were published")
 }
 
 func TestDurableCancellationLetsActiveJobFinishItsSteps(t *testing.T) {

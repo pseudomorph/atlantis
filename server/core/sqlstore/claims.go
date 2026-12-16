@@ -132,6 +132,12 @@ func checkExecutionClaim(claim executionClaim, executionID string, err error) er
 	return nil
 }
 
+// Jobs retain the pull and execution that admitted them, fencing writes after recovery.
+func (s *Store) guardJob(tx *gorm.DB, row job) error {
+	claim, err := lockClaim(tx, row.PullID)
+	return checkExecutionClaim(claim, row.ExecutionID, err)
+}
+
 func (s *Store) CheckClaim(p models.PullRequest) error {
 	return s.db.Transaction(func(tx *gorm.DB) error { return s.guard(tx, p) })
 }
@@ -149,6 +155,12 @@ func (s *Store) ReleaseClaim(p models.PullRequest) error {
 		}
 		if row.ClosePending {
 			return db.ErrClosePending
+		}
+		// Non-PR inputs belong to one invocation and are invalidated on release.
+		if p.Num < 0 {
+			if err := tx.Where("pull_id IN (?)", pullIDs(tx, p.BaseRepo, p.Num)).Delete(&pendingPlan{}).Error; err != nil {
+				return err
+			}
 		}
 		return deleteClaim(tx, p)
 	})
@@ -320,8 +332,7 @@ func acquireRecovery(tx *gorm.DB, pullID, executionID, revision, actor string, c
 	}
 	// Invalidate saved plans in the same transaction as unlock admission,
 	// including projects without reservation rows. Applied dependencies remain valid.
-	if err := tx.Model(&projectStatus{}).Where("pull_id = ? AND status <> ?", pullID, models.AppliedPlanStatus).
-		Updates(map[string]any{"status": models.DiscardedPlanStatus, "plan_hash": "", "policies": nil}).Error; err != nil {
+	if err := discardPullPlans(tx, pullID, true); err != nil {
 		return fmt.Errorf("discarding pull request plans: %w", err)
 	}
 	if missing {

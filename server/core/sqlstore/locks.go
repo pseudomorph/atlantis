@@ -110,7 +110,7 @@ func loadLocks(tx, query *gorm.DB) ([]models.ProjectLock, error) {
 
 // locks reads and optionally removes the same rows in one transaction. Removal
 // locks each pull through the execution claim, then deletes exactly the rows it returns
-// and discards their project status.
+// discards their pending plans and unapplied project status.
 func (s *Store) locks(where func(*gorm.DB) *gorm.DB, remove bool, executionID string) ([]models.ProjectLock, error) {
 	var result []models.ProjectLock
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -128,9 +128,12 @@ func (s *Store) locks(where func(*gorm.DB) *gorm.DB, remove bool, executionID st
 				}
 			}
 			for _, lock := range result {
+				if err := tx.Where("project_id IN (?) AND pull_id IN (?)", projectIDs(tx, lock.Pull.BaseRepo, lock.Project, lock.Workspace), pullIDs(tx, lock.Pull.BaseRepo, lock.Pull.Num)).Delete(&pendingPlan{}).Error; err != nil {
+					return err
+				}
 				if err := tx.Model(&projectStatus{}).Where("pull_id IN (?) AND project_id IN (?) AND status <> ?",
 					pullIDs(tx, lock.Pull.BaseRepo, lock.Pull.Num), projectIDs(tx, lock.Pull.BaseRepo, lock.Project, lock.Workspace), models.AppliedPlanStatus).
-					Update("status", models.DiscardedPlanStatus).Error; err != nil {
+					Updates(map[string]any{"status": models.DiscardedPlanStatus, "plan_hash": ""}).Error; err != nil {
 					return err
 				}
 			}
@@ -178,7 +181,32 @@ func (s *Store) UnlockInRepoIfOwnedByPull(repo models.Repo, p models.Project, wo
 }
 
 func (s *Store) UnlockByPullInRepo(repo models.Repo, number int) ([]models.ProjectLock, error) {
-	return s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Where("pull_id IN (?)", pullIDs(tx, repo, number)) }, true, repo.ExecutionID())
+	var released []models.ProjectLock
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		row, err := lockPull(tx, pullIDs(tx, repo, number))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p := models.PullRequest{BaseRepo: repo, Num: number, Execution: repo.Execution}
+		if err := s.guard(tx, p); err != nil {
+			return err
+		}
+		released, err = loadLocks(tx, tx.Where("pull_id = ?", row.ID))
+		if err != nil {
+			return err
+		}
+		if err := discardPullPlans(tx, row.ID, true); err != nil {
+			return err
+		}
+		return tx.Where("pull_id = ?", row.ID).Delete(&lock{}).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unlocking pull: %w", err)
+	}
+	return released, nil
 }
 
 // errRepositoryIdentityRequired rejects lock lookups by repository full name.

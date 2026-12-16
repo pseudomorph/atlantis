@@ -4,6 +4,7 @@
 package sqlstore
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -54,14 +55,25 @@ func TestGeneratedStorageTimestamps(t *testing.T) {
 		acquired, projectLock, err := s.TryLock(models.ProjectLock{Pull: p, Project: j.Project, Workspace: j.Workspace})
 		Ok(t, err)
 		Assert(t, acquired, "project lock unavailable")
+		Ok(t, s.StartPlan(j.ID))
+		snapshot := validSnapshot(j.ID)
+		Ok(t, s.BeginSnapshot(snapshot))
+		blobs := BlobStore{Store: s}
+		meta, err := blobs.PutSnapshot(j.ID, strings.NewReader("output"))
+		Ok(t, err)
+		snapshot.Size, snapshot.SHA256 = meta.Size, meta.SHA256
+		Ok(t, s.CommitSnapshot(snapshot))
 		Ok(t, s.FinishJob(j.ID, j.Pull.ExecutionID(), "succeeded", ""))
 		job, err := s.Job(j.ID)
 		Ok(t, err)
 		Assert(t, job.FinishedAt != nil, "job did not finish")
+		published, err := s.Snapshot(j.ID)
+		Ok(t, err)
+		Assert(t, published != nil, "snapshot is missing")
 		after, err := databaseNow(s.db)
 		Ok(t, err)
 		for name, instant := range map[string]time.Time{
-			"job start": job.StartedAt, "job finish": *job.FinishedAt, "lock": projectLock.Time,
+			"job start": job.StartedAt, "job finish": *job.FinishedAt, "snapshot": published.CreatedAt, "lock": projectLock.Time,
 		} {
 			Assert(t, !instant.Before(before) && !instant.After(after), "%s timestamp did not come from the database clock", name)
 			Equals(t, 0, instant.Nanosecond()%1000)
@@ -85,4 +97,25 @@ func TestRecoveryJobBreaksTimestampTiesByID(t *testing.T) {
 	id, err := s.RecoveryJob(p.BaseRepo, p.Num)
 	Ok(t, err)
 	Equals(t, "b", id)
+}
+
+func TestEqualPlanTimestampsHaveStableOrder(t *testing.T) {
+	s := conformanceStore(t)
+	p := claimPull()
+	Ok(t, s.AcquireClaim(p, "owner", "plan"))
+	p.Execution = &models.Execution{ID: "owner"}
+	for _, id := range []string{"b", "a"} {
+		j := claimJob(p, id)
+		j.StartedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		j.Project = models.NewProject(p.BaseRepo.FullName, ".", id)
+		Ok(t, s.StartJob(j))
+		Ok(t, s.StartPlan(j.ID))
+		a := validSnapshot(j.ID)
+		Ok(t, s.BeginSnapshot(a))
+		Ok(t, s.CommitSnapshot(a))
+		Ok(t, s.FinishJob(id, p.ExecutionID(), "succeeded", ""))
+	}
+	plans, err := s.PendingPlans(p.BaseRepo, p.Num)
+	Ok(t, err)
+	Equals(t, []string{"a", "b"}, []string{plans[0].ID, plans[1].ID})
 }
