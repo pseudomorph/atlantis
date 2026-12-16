@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/db"
@@ -22,6 +23,12 @@ type ExecutionCoordinator struct {
 	// CloseCleanup runs close cleanup deferred by a busy claim. It runs under
 	// the releasing execution's claim, so no other command can start first.
 	CloseCleanup func(models.PullRequest, logging.SimpleLogging) error
+	// WorkingDir holds this server's checkouts. Durable state lives in the
+	// database and artifact storage, so a checkout lives for one command: it
+	// is removed when the command takes ownership and again before it gives
+	// ownership up. Any server may run the next command for the pull, and
+	// nothing it reads can be left over from an earlier command.
+	WorkingDir WorkingDir
 	// newAPIPullNumber lets tests supply deterministic identity candidates.
 	newAPIPullNumber func() int
 }
@@ -112,6 +119,15 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, mode admission, com
 		ctx.Pull.BaseRepo.Execution = nil
 		return nil, nil, claimErr
 	}
+	if err := s.removeCheckout(ctx.Log, ctx.Pull); err != nil {
+		if releaseErr := s.Store.ReleaseClaim(ctx.Pull); releaseErr != nil {
+			ctx.Log.Err("releasing execution claim: %v", releaseErr)
+		}
+		finishDrain()
+		ctx.Pull.Execution = nil
+		ctx.Pull.BaseRepo.Execution = nil
+		return nil, nil, fmt.Errorf("removing previous checkout: %w", err)
+	}
 	releaseErr := s.attachRelease(ctx.Pull, ctx.Log, finishDrain)
 	return handle.Close, releaseErr, nil
 }
@@ -136,7 +152,21 @@ func trackClaim(store db.ExecutionStore, executionID string) func() {
 	return func() {}
 }
 
+// removeCheckout deletes this server's checkout of the pull, if it has one.
+func (s *ExecutionCoordinator) removeCheckout(logger logging.SimpleLogging, pull models.PullRequest) error {
+	if s.WorkingDir == nil {
+		return nil
+	}
+	if _, err := s.WorkingDir.GetPullDir(pull.BaseRepo, pull); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return s.WorkingDir.Delete(logger, pull.BaseRepo, pull)
+}
+
 func (s *ExecutionCoordinator) release(pull models.PullRequest, logger logging.SimpleLogging) error {
+	if err := s.removeCheckout(logger, pull); err != nil {
+		logger.Err("removing checkout: %v", err)
+	}
 	err := s.Store.ReleaseClaim(pull)
 	if errors.Is(err, db.ErrClosePending) {
 		return s.finishClose(pull, logger)

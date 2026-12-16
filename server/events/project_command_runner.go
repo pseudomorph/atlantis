@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/core/terraform"
 	"github.com/runatlantis/atlantis/server/events/command"
@@ -347,6 +348,7 @@ func errorWithStepOutput(err error, outputs []string) error {
 
 // DefaultProjectCommandRunner implements ProjectCommandRunner.
 type DefaultProjectCommandRunner struct {
+	ChildEnv                  execenv.Filter
 	VcsClient                 vcs.Client
 	Locker                    ProjectLocker
 	LockURLGenerator          LockURLGenerator
@@ -1076,7 +1078,7 @@ func (p *DefaultProjectCommandRunner) doApply(ctx command.ProjectContext) (apply
 		}
 	}
 
-	if err := ValidateNonPRAPIRefUnchanged(ctx, repoDir); err != nil {
+	if err := ValidateNonPRAPIRefUnchanged(ctx, repoDir, p.ChildEnv...); err != nil {
 		return "", "", "", err
 	}
 
@@ -1085,7 +1087,7 @@ func (p *DefaultProjectCommandRunner) doApply(ctx command.ProjectContext) (apply
 	}
 	outputs, err := p.runSteps(ctx.Steps, ctx, absPath)
 	if err == nil {
-		err = ValidateNonPRAPIRefUnchanged(ctx, repoDir)
+		err = ValidateNonPRAPIRefUnchanged(ctx, repoDir, p.ChildEnv...)
 	}
 	if err == nil {
 		if validator, ok := p.ApplyPlanValidator.(ApplyCommandStartValidator); ok {
@@ -1315,7 +1317,7 @@ func (p *DefaultProjectCommandRunner) runSteps(steps []valid.Step, ctx command.P
 		case "policy_check":
 			out, err = p.PolicyCheckStepRunner.Run(ctx, step.ExtraArgs, absPath, envs)
 		case "apply":
-			if err = ValidateNonPRAPIRefUnchanged(ctx, absPath); err != nil {
+			if err = ValidateNonPRAPIRefUnchanged(ctx, absPath, p.ChildEnv...); err != nil {
 				return outputs, err
 			}
 			if ctx.CommandName == command.Apply && p.ApplyPlanValidator != nil {

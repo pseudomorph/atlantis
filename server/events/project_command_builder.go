@@ -333,7 +333,7 @@ func (p *DefaultProjectCommandBuilder) restorePullDir(pullDir string, r models.R
 		return pullDir, nil
 	}
 	planPullDir := runtime.GetPlanPullDir(p.LocalSharePlanDir, r, pull)
-	if err := utils.EnsureSubPath(filepath.Join(p.LocalSharePlanDir, workingDirPrefix), planPullDir); err != nil {
+	if err := utils.EnsureSubPath(filepath.Join(p.LocalSharePlanDir, WorkingDirPrefix), planPullDir); err != nil {
 		return "", fmt.Errorf("plan path traversal detected: %w", err)
 	}
 	return planPullDir, nil
@@ -1697,11 +1697,11 @@ func (p *DefaultProjectCommandBuilder) buildProjectCommand(ctx *command.Context,
 	if err != nil {
 		return projCtx, err
 	}
-	// Durable plans can be restored into any checkout, so a targeted apply
-	// recovers each missing workspace even when something else, such as a
-	// pre-workflow hook, already recreated the default checkout.
+	// With durable storage a command starts without a checkout, so a targeted
+	// command clones each workspace it needs even when something else, such as
+	// a pre-workflow hook, already recreated the default checkout.
 	_, durablePlans := p.PlanStore.(planstore.Inventory)
-	if recloned || (durablePlans && cmd.Name == command.Apply) {
+	if recloned || durablePlans {
 		if err := p.cloneMissingWorkspaces(ctx, projCtx); err != nil {
 			return nil, err
 		}
@@ -1744,8 +1744,19 @@ func (p *DefaultProjectCommandBuilder) cloneMissingWorkspaces(ctx *command.Conte
 }
 
 func (p *DefaultProjectCommandBuilder) setExpectedPlanHashes(ctx *command.Context, projCtxs []command.ProjectContext) error {
+	var checkedRestoreSupport, restoreSupported bool
 	for i := range projCtxs {
-		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, projCtxs[i].Workspace)
+		workspace := projCtxs[i].Workspace
+		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, workspace)
+		if p.PlanStore != nil && errors.Is(err, os.ErrNotExist) {
+			if !checkedRestoreSupport {
+				restoreSupported = !errors.Is(p.PlanStore.RestorePlans("", "", "", 0), runtime.ErrRestoreNotSupported)
+				checkedRestoreSupport = true
+			}
+			if restoreSupported {
+				repoDir, err = p.WorkingDir.Clone(ctx.Log, ctx.HeadRepo, ctx.Pull, workspace)
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("getting working directory for workspace %q: %w", projCtxs[i].Workspace, err)
 		}

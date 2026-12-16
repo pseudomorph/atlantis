@@ -4,6 +4,7 @@
 package server
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/logs"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
+	"github.com/runatlantis/atlantis/server/events"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
 	. "github.com/runatlantis/atlantis/testing"
@@ -152,8 +154,127 @@ func TestDurableHeartbeatRefreshesAndSweeps(t *testing.T) {
 	pull := models.PullRequest{BaseRepo: models.Repo{FullName: "org/repo"}, Num: 1, State: models.OpenPullState}
 	pull.Execution = &models.Execution{ID: uuid.NewString()}
 	Ok(t, store.AcquireClaim(pull, pull.ExecutionID(), "plan"))
+	defer store.TrackClaim(pull.ExecutionID())()
 	heartbeat := runtime.Heartbeat(logging.NewNoopLogger(t))
 	heartbeat()
 	// A refreshed claim is live, so the sweep in the same round leaves it active.
 	Ok(t, store.CheckClaim(pull))
+}
+
+func TestSharedHeartbeatGivesPeersTimeToRefreshAfterAnOutage(t *testing.T) {
+	store := &heartbeatTestStore{}
+	now := time.Now()
+	tick := runStorageHeartbeat(store, true, func() time.Time { return now }, logging.NewNoopLogger(t))
+	interval := sqlstore.ClaimHeartbeatInterval
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, 0, store.sweeps)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = errors.New("database unavailable")
+	now = now.Add(interval)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = nil
+	now = now.Add(sqlstore.ClaimExpiry)
+	previousRefreshes := store.refreshes
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, previousRefreshes+int(sqlstore.ClaimExpiry/interval), store.refreshes)
+	Equals(t, 1, store.sweeps)
+	tick()
+	Equals(t, 2, store.sweeps)
+}
+
+type heartbeatTestStore struct {
+	refreshErr error
+	refreshes  int
+	sweeps     int
+}
+
+func (s *heartbeatTestStore) RefreshClaimHeartbeats() (int64, error) {
+	s.refreshes++
+	return 0, s.refreshErr
+}
+
+func (s *heartbeatTestStore) ExpireClaims() ([]sqlstore.ExpiredClaim, error) {
+	s.sweeps++
+	return nil, nil
+}
+
+func TestSharedArtifactsWarning(t *testing.T) {
+	dataDir := t.TempDir()
+	shared := t.TempDir()
+	for _, c := range []struct {
+		name      string
+		database  string
+		artifacts StorageArtifactsConfig
+		warn      bool
+	}{
+		{"sqlite filesystem", "sqlite", StorageArtifactsConfig{Type: "filesystem"}, false},
+		{"postgres database", "postgres", StorageArtifactsConfig{Type: "database"}, false},
+		{"postgres default directory", "postgres", StorageArtifactsConfig{Type: "filesystem"}, true},
+		{"postgres directory inside data-dir", "postgres", StorageArtifactsConfig{Type: "filesystem", Directory: filepath.Join(dataDir, "shared")}, true},
+		{"postgres shared directory", "postgres", StorageArtifactsConfig{Type: "filesystem", Directory: shared}, false},
+		{"postgres sibling directory", "postgres", StorageArtifactsConfig{Type: "filesystem", Directory: dataDir + "-artifacts"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			config := UserConfig{DataDir: dataDir, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: c.database}, Artifacts: c.artifacts}}
+			Equals(t, c.warn, sharedArtifactsWarning(config) != "")
+		})
+	}
+}
+
+func TestDurableStartupLeavesCheckoutsForClaimedCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenServer(dataDir)
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, store.Close()) })
+	leftover := filepath.Join(dataDir, events.WorkingDirPrefix, "github.com", "org", "repo", "1", "default", "default.tfplan")
+	Ok(t, os.MkdirAll(filepath.Dir(leftover), 0700))
+	Ok(t, os.WriteFile(leftover, []byte("old plan"), 0600))
+	runtime, err := newStorageRuntime(store, UserConfig{DataDir: dataDir, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: "sqlite"}}})
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, runtime.Artifacts.Blobs.Close()) })
+	data, err := os.ReadFile(leftover)
+	Ok(t, err)
+	Equals(t, "old plan", string(data))
+}
+
+func TestDurableFilesystemArtifactsStayOutsideCheckouts(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenServer(dataDir)
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, store.Close()) })
+	checkouts := filepath.Join(dataDir, events.WorkingDirPrefix)
+	Ok(t, os.Mkdir(checkouts, 0700))
+	alias := filepath.Join(t.TempDir(), "checkout-alias")
+	Ok(t, os.Symlink(checkouts, alias))
+	for _, tc := range []struct {
+		name, directory string
+		rejected        bool
+	}{
+		{"checkout root", checkouts, true},
+		{"checkout child", filepath.Join(checkouts, "github.com", "artifacts"), true},
+		{"aliased checkout child", filepath.Join(alias, "github.com", "artifacts"), true},
+		{"sibling", filepath.Join(dataDir, "repos-artifacts"), false},
+		{"default", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := UserConfig{DataDir: dataDir, Storage: &StorageConfig{Artifacts: StorageArtifactsConfig{Type: "filesystem", Directory: tc.directory}}}
+			runtime, err := newStorageRuntime(store, config)
+			if tc.rejected {
+				ErrContains(t, "filesystem artifacts must be outside the checkout directory", err)
+				return
+			}
+			Ok(t, err)
+			Ok(t, runtime.Artifacts.Blobs.Close())
+		})
+	}
 }

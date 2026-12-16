@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/jobs"
 )
@@ -21,6 +22,7 @@ type PreWorkflowHookRunner interface {
 }
 
 type DefaultPreWorkflowHookRunner struct {
+	ChildEnv      execenv.Filter
 	Jobs          *jobs.Service
 	OutputHandler jobs.ProjectCommandOutputHandler
 }
@@ -64,7 +66,7 @@ func (wh DefaultPreWorkflowHookRunner) Run(ctx models.WorkflowHookCommandContext
 		finalEnvVars = append(finalEnvVars, fmt.Sprintf("%s=%s", key, val))
 	}
 
-	cmd.Env = finalEnvVars
+	cmd.Env = wh.ChildEnv.Apply(finalEnvVars)
 	out, err := cmd.CombinedOutput()
 
 	outString := strings.ReplaceAll(string(out), "\n", "\r\n")

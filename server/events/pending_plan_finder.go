@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/logging"
 	"github.com/runatlantis/atlantis/server/utils"
@@ -25,6 +26,7 @@ type PendingPlanFinder interface {
 
 // DefaultPendingPlanFinder finds unapplied plans.
 type DefaultPendingPlanFinder struct {
+	ChildEnv          execenv.Filter
 	Log               logging.SimpleLogging
 	DataDir           string
 	LocalSharePlanDir string
@@ -83,7 +85,7 @@ func (p *DefaultPendingPlanFinder) planPullDir(pullDir string) (string, bool, er
 		return pullDir, false, nil
 	}
 
-	cloneRoot := filepath.Clean(filepath.Join(p.DataDir, workingDirPrefix))
+	cloneRoot := filepath.Clean(filepath.Join(p.DataDir, WorkingDirPrefix))
 	cleanPullDir := filepath.Clean(pullDir)
 	relPullDir, err := filepath.Rel(cloneRoot, cleanPullDir)
 	if err != nil {
@@ -96,7 +98,7 @@ func (p *DefaultPendingPlanFinder) planPullDir(pullDir string) (string, bool, er
 	// SecureJoin resolves the PR-derived relative path against the plan store
 	// repos root and guarantees the result stays within it (rejecting "..",
 	// absolute paths, and symlink escapes).
-	planStoreRoot := filepath.Join(p.LocalSharePlanDir, workingDirPrefix)
+	planStoreRoot := filepath.Join(p.LocalSharePlanDir, WorkingDirPrefix)
 	planPullDir, err := securejoin.SecureJoin(planStoreRoot, relPullDir)
 	if err != nil {
 		return "", false, fmt.Errorf("resolving plan pull directory for %q: %w", pullDir, err)
@@ -130,7 +132,7 @@ func (p *DefaultPendingPlanFinder) findInGitWorkspaces(pullDir string) ([]Pendin
 
 		// Skip directories that are not workspace clone roots (e.g. stray
 		// directories left by external processes).
-		workspaceIsGitRoot, err := isGitWorkTreeRoot(repoDir)
+		workspaceIsGitRoot, err := p.isGitWorkTreeRoot(repoDir)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -142,6 +144,7 @@ func (p *DefaultPendingPlanFinder) findInGitWorkspaces(pullDir string) ([]Pendin
 		// them.
 		lsCmd := exec.Command("git", "ls-files", ".", "--others") // nolint: gosec
 		lsCmd.Dir = repoDir
+		p.ChildEnv.Set(lsCmd)
 		lsOut, err := lsCmd.CombinedOutput()
 		if err != nil {
 			return nil, nil, fmt.Errorf("running 'git ls-files . --others' in '%s' directory: %s: %w", repoDir, string(lsOut), err)
@@ -175,7 +178,7 @@ func (p *DefaultPendingPlanFinder) findInPlanStore(clonePullDir string, planPull
 	// store root via SecureJoin at the point of use, so the path handed to
 	// os.ReadDir is provably contained within that root regardless of how the
 	// caller built it. This is idempotent for values produced by planPullDir().
-	planStoreRoot := filepath.Join(p.LocalSharePlanDir, workingDirPrefix)
+	planStoreRoot := filepath.Join(p.LocalSharePlanDir, WorkingDirPrefix)
 	relPlanPullDir, err := filepath.Rel(planStoreRoot, planPullDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checking plan pull directory %q: %w", planPullDir, err)
@@ -227,7 +230,7 @@ func (p *DefaultPendingPlanFinder) findInPlanStore(clonePullDir string, planPull
 			p.debug("skipping plan store workspace %q because clone path %q is not a directory", workspace, cloneRepoDir)
 			continue
 		}
-		workspaceIsGitRoot, err := isGitWorkTreeRoot(cloneRepoDir)
+		workspaceIsGitRoot, err := p.isGitWorkTreeRoot(cloneRepoDir)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -289,9 +292,10 @@ func workspaceRepoDir(absPullDir, workspace string) (string, error) {
 	return repoDir, nil
 }
 
-func isGitWorkTreeRoot(repoDir string) (bool, error) {
+func (p *DefaultPendingPlanFinder) isGitWorkTreeRoot(repoDir string) (bool, error) {
 	showPrefixCmd := exec.Command("git", "rev-parse", "--is-inside-work-tree", "--show-prefix") // nolint: gosec
 	showPrefixCmd.Dir = repoDir
+	p.ChildEnv.Set(showPrefixCmd)
 	showPrefixOut, err := showPrefixCmd.CombinedOutput()
 	if err != nil {
 		output := string(showPrefixOut)

@@ -535,7 +535,7 @@ func TestSplitConfiguredArgPreservesExpansionIntent(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
-			Equals(t, test.expected, splitConfiguredArg(test.value, env))
+			Equals(t, test.expected, splitConfiguredArg(test.value, env, nil))
 		})
 	}
 }
@@ -554,4 +554,19 @@ func TestConftestTestCommandArgs_buildProtectsBothConfiguredSources(t *testing.T
 	Ok(t, err)
 	Equals(t, []string{"conftest", "test", "-p", "$CONFTEST_SECRET",
 		"/tmp/$CONFTEST_SECRET.json", "--no-color", "--namespace=$CONFTEST_SECRET"}, got)
+}
+
+func TestConftestArgsExcludeServerCredential(t *testing.T) {
+	t.Setenv("ATLANTIS_TEST_CHILD_DSN", "test-dsn")
+	args := ConftestTestCommandArgs{
+		PolicyArgs: []Arg{NewPolicyArg("/policies")},
+		ExtraArgs:  []string{"--namespace=$ATLANTIS_TEST_CHILD_DSN"},
+		InputFile:  "/tmp/default.json",
+		Command:    "conftest",
+		Env:        map[string]string{"ATLANTIS_TEST_CHILD_DSN": "workflow override"},
+		childEnv:   []string{"ATLANTIS_TEST_CHILD_DSN"},
+	}
+	got, err := args.build()
+	Ok(t, err)
+	Equals(t, "--namespace=", got[len(got)-1])
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/runatlantis/atlantis/server"
 	events_controllers "github.com/runatlantis/atlantis/server/controllers/events"
 	"github.com/runatlantis/atlantis/server/core/artifacts"
+	runtimemocks "github.com/runatlantis/atlantis/server/core/runtime/mocks"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
 	"github.com/runatlantis/atlantis/server/core/sqlstore/sqlstoretest"
 	"github.com/runatlantis/atlantis/server/events"
@@ -33,13 +34,18 @@ import (
 
 // durableE2E holds one server's durable-storage runtime. Reusing DataDir in a
 // second setup restarts the server against the same database and artifacts.
+// Setting DSN instead starts another server, with its own data directory,
+// sharing that PostgreSQL database.
 type durableE2E struct {
 	DataDir   string
+	DSN       string
 	Store     *sqlstore.Store
 	Artifacts *artifacts.Service
 	Jobs      *jobs.Service
 	Execution *events.ExecutionCoordinator
 	closed    bool
+	// restarted is set when setup reuses DataDir.
+	restarted bool
 }
 
 // durableDatabaseEnv selects the database for the durable e2e tests: unset for
@@ -72,7 +78,12 @@ func (d *durableE2E) open(t *testing.T) {
 	t.Helper()
 	var store *sqlstore.Store
 	var err error
-	if dsn := durableDSN(t, d.DataDir); dsn != "" {
+	dsn := d.DSN
+	if dsn == "" {
+		dsn = durableDSN(t, d.DataDir)
+	}
+	if dsn != "" {
+		d.DSN = dsn
 		store, err = sqlstore.OpenPostgresServer(dsn, d.DataDir)
 	} else {
 		store, err = sqlstore.OpenServer(d.DataDir)
@@ -80,6 +91,13 @@ func (d *durableE2E) open(t *testing.T) {
 	Ok(t, err)
 	// Startup marks work left by a previous process uncertain, as the server does.
 	Ok(t, store.MarkPreviousExecutionsUncertain())
+	if dsn != "" && d.restarted {
+		// On PostgreSQL the previous process's claims stay active until their
+		// heartbeat expires. Restart after the expiry, once the sweep has run.
+		sqlstoretest.AgeHeartbeats(t, dsn, "server_instance_id <> $1", store.InstanceID())
+		_, err := store.ExpireClaims()
+		Ok(t, err)
+	}
 	blobs := sqlstore.BlobStore{Store: store}
 	d.Store = store
 	d.Artifacts = &artifacts.Service{Records: store, Blobs: blobs}
@@ -104,6 +122,9 @@ type durableServer struct {
 	vcs       *vcsmocks.MockClient
 	workspace *events.FileWorkspace
 	storage   *durableE2E
+	// hooks is this server's pre-workflow hook runner. Setup replaces the
+	// package-level mock, so a test running two servers stubs this one.
+	hooks *runtimemocks.MockPreWorkflowHookRunner
 }
 
 func startDurableServer(t *testing.T, repoDir, headSHA string, storage *durableE2E) durableServer {
@@ -113,7 +134,7 @@ func startDurableServer(t *testing.T, repoDir, headSHA string, storage *durableE
 	workspace.TestingOverrideHeadCloneURL = fmt.Sprintf("file://%s", repoDir)
 	When(githubGetter.GetPullRequest(Any[logging.SimpleLogging](), Any[models.Repo](), Any[int]())).ThenReturn(GitHubPullRequestParsed(headSHA), nil)
 	When(vcsClient.GetModifiedFiles(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest]())).ThenReturn([]string{"main.tf"}, nil)
-	return durableServer{ctrl: ctrl, vcs: vcsClient, workspace: workspace, storage: storage}
+	return durableServer{ctrl: ctrl, vcs: vcsClient, workspace: workspace, storage: storage, hooks: mockPreWorkflowHookRunner}
 }
 
 func (s durableServer) comment(t *testing.T, body string) {
@@ -285,10 +306,6 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	parser := &events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}
 	pull, _, _, err := parser.ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	dir, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	planPath := filepath.Join(dir, "default.tfplan")
-
 	entered, release := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(release) })
@@ -306,8 +323,7 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	}
 
 	ResponseContains(t, s.close(t), 200, "Pull request cleaned successfully")
-	_, err = os.Stat(planPath)
-	Ok(t, err)
+	Assert(t, len(pullDirs(t, s)) == 1, "close removed the working directory of a running command")
 	locks, err := s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
@@ -321,8 +337,7 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("command did not finish")
 	}
-	_, err = os.Stat(dir)
-	Assert(t, os.IsNotExist(err), "deferred close kept the checkout: %v", err)
+	Assert(t, len(pullDirs(t, s)) == 0, "deferred close kept the checkout")
 	locks, err = s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 0, len(locks))
@@ -353,10 +368,6 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 	parser := &events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}
 	pull, _, _, err := parser.ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	dir, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	planPath := filepath.Join(dir, "default.tfplan")
-
 	entered, release := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(release) })
@@ -377,6 +388,7 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 		t.Fatal("command did not enter its post-workflow hook")
 	}
 	ResponseContains(t, s.close(t), 200, "Pull request cleaned successfully")
+	Assert(t, len(pullDirs(t, s)) == 1, "close removed the working directory of a running command")
 	unblock.Do(func() { close(release) })
 	select {
 	case <-done:
@@ -385,18 +397,27 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 	}
 	Equals(t, int32(1), cleanups.Load())
 
-	// The PR is reopened and planned again.
+	// The PR is reopened and planned again. The plan is durable; its checkout
+	// lasts only for the command.
 	s.comment(t, "atlantis plan")
 	lastReplyContains(t, s, "Plan: 3 to add")
 	Equals(t, int32(1), cleanups.Load())
-	_, err = os.Stat(planPath)
-	Ok(t, err)
+	Assert(t, len(pullDirs(t, s)) == 0, "checkout outlived its command")
+	Equals(t, 1, len(pendingPlans(t, s, headSHA)))
 	locks, err := s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
 	status, err := s.storage.Store.GetPullStatus(pull)
 	Ok(t, err)
 	Assert(t, status != nil, "the fresh plan lost its pull status")
+}
+
+// pullDirs lists working directories for the test pull request (number 2).
+func pullDirs(t *testing.T, s durableServer) []string {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(pullWorkingDir(s), "*", "runatlantis", "atlantis-tests", "2"))
+	Ok(t, err)
+	return dirs
 }
 
 func TestDurableStorageCancelKeepsActiveOwnership(t *testing.T) {
@@ -455,25 +476,20 @@ func TestDurableStorageRecoveryDiscardsPlansWithRepoLockingDisabled(t *testing.T
 	Equals(t, 0, len(locks))
 	pull, _, _, err := (&events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}).ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	workingDir, err := first.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	plan := filepath.Join(workingDir, "default.tfplan")
-	_, err = os.Stat(plan)
-	Ok(t, err)
+	// The checkout lasts one command; the plan survives in durable storage.
+	Equals(t, 0, len(pullDirs(t, first)))
+	Equals(t, 1, len(pendingPlans(t, first, headSHA)))
 	Ok(t, storage.Store.AcquireClaim(pull, "interrupted-owner", "plan"))
 	storage.stop(t)
 
 	restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: storage.DataDir})
 	restarted.comment(t, "atlantis unlock --confirm-stopped")
 	lastReplyContains(t, restarted, "plans discarded")
-	_, err = os.Stat(plan)
-	Assert(t, os.IsNotExist(err), "expected saved plan to be removed, got %v", err)
+	Equals(t, 0, len(pendingPlans(t, restarted, headSHA)))
 	status, err := restarted.storage.Store.GetPullStatus(pull)
 	Ok(t, err)
 	Equals(t, models.DiscardedPlanStatus, status.Projects[0].Status)
 	Equals(t, "", status.Projects[0].PlanHash)
-	_, err = os.Stat(filepath.Join(workingDir, ".git"))
-	Ok(t, err)
 }
 
 func TestDurableStorageRestoresProviderFreeBackend(t *testing.T) {
