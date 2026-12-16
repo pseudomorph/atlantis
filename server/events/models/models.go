@@ -865,6 +865,7 @@ type Job struct {
 	ManagedPlan      bool
 	ID               string
 	ExecutionID      string `json:"-"`
+	ServerInstance   string `json:"-"`
 	Pull             PullRequest
 	Project          Project
 	Workspace        string

@@ -19,6 +19,14 @@ type executionClaim struct {
 	ExecutionID, State    string
 	AcquiredAt            time.Time
 	CommandName, Revision string
+	// ServerInstanceID is the process holding the claim; HeartbeatAt is its last refresh.
+	ServerInstanceID string
+	HeartbeatAt      time.Time
+}
+
+// newClaim is an active claim held by this server instance.
+func (s *Store) newClaim(pullID, executionID, commandName, revision string, now time.Time) executionClaim {
+	return executionClaim{PullID: pullID, ExecutionID: executionID, State: "active", AcquiredAt: now, CommandName: commandName, Revision: revision, ServerInstanceID: s.instance, HeartbeatAt: now}
 }
 
 // Recovery and close cleanup record these names in the claim.
@@ -62,7 +70,7 @@ func (s *Store) acquireClaim(p models.PullRequest, executionID, commandName stri
 		if err != nil {
 			return err
 		}
-		claim := executionClaim{PullID: row.ID, ExecutionID: executionID, State: "active", AcquiredAt: now, CommandName: commandName, Revision: p.HeadCommit}
+		claim := s.newClaim(row.ID, executionID, commandName, p.HeadCommit, now)
 		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&claim)
 		if result.Error != nil {
 			return result.Error
@@ -239,11 +247,12 @@ func (s *Store) MarkUncertain(p models.PullRequest) error {
 	return nil
 }
 
-// MarkPreviousExecutionsUncertain blocks work left by the prior server.
-// The SQLite process lock proves the server exited, not that Terraform children stopped.
+// MarkPreviousExecutionsUncertain blocks work left by earlier server instances
+// without waiting for their claims to expire. The SQLite process lock proves the
+// earlier server exited, not that Terraform children stopped.
 func (s *Store) MarkPreviousExecutionsUncertain() error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&executionClaim{}).Where("state = ?", "active").Update("state", "uncertain").Error; err != nil {
+		if err := tx.Model(&executionClaim{}).Where("state = ? AND server_instance_id <> ?", "active", s.instance).Update("state", "uncertain").Error; err != nil {
 			return err
 		}
 		now, err := databaseNow(tx)
@@ -284,7 +293,7 @@ func (s *Store) AcquireUnlockClaim(p models.PullRequest, executionID, actor stri
 		if err != nil {
 			return err
 		}
-		return acquireRecovery(tx, row.ID, executionID, p.HeadCommit, actor, confirmedStopped, nil)
+		return s.acquireRecovery(tx, row.ID, executionID, p.HeadCommit, actor, confirmedStopped, nil)
 	})
 }
 
@@ -310,12 +319,12 @@ func (s *Store) AcquireAPIJobUnlock(id, executionID, actor string, confirmedStop
 		}
 		p.Execution = &models.Execution{ID: executionID}
 		p.BaseRepo.Execution = p.Execution
-		return acquireRecovery(tx, source.PullID, executionID, source.Revision, actor, confirmedStopped, &source)
+		return s.acquireRecovery(tx, source.PullID, executionID, source.Revision, actor, confirmedStopped, &source)
 	})
 	return p, err
 }
 
-func acquireRecovery(tx *gorm.DB, pullID, executionID, revision, actor string, confirmed bool, source *job) error {
+func (s *Store) acquireRecovery(tx *gorm.DB, pullID, executionID, revision, actor string, confirmed bool, source *job) error {
 	// Recovery can create a missing claim, but it requires an existing pull.
 	if _, err := lockPull(tx, pullID); err != nil {
 		return err
@@ -329,6 +338,14 @@ func acquireRecovery(tx *gorm.DB, pullID, executionID, revision, actor string, c
 	now, err := databaseNow(tx)
 	if err != nil {
 		return err
+	}
+	// A claim whose heartbeat has expired is uncertain even before the sweep
+	// reaches it. Expiry never transfers the claim; it still needs attestation.
+	if !missing && claimExpired(existing, now, s.claimExpiry) {
+		if err := expireClaim(tx, existing, now); err != nil {
+			return err
+		}
+		existing.State = "uncertain"
 	}
 	if !missing {
 		if existing.State != "uncertain" {
@@ -366,10 +383,11 @@ func acquireRecovery(tx *gorm.DB, pullID, executionID, revision, actor string, c
 		return fmt.Errorf("discarding pull request plans: %w", err)
 	}
 	if missing {
-		return tx.Create(&executionClaim{PullID: pullID, ExecutionID: executionID, State: "active", AcquiredAt: now, CommandName: unlockCommand, Revision: revision}).Error
+		claim := s.newClaim(pullID, executionID, unlockCommand, revision, now)
+		return tx.Create(&claim).Error
 	}
 	result := tx.Model(&executionClaim{}).Where("pull_id = ? AND execution_id = ? AND state = ?", pullID, existing.ExecutionID, "uncertain").
-		Updates(map[string]any{"execution_id": executionID, "state": "active", "acquired_at": now, "command_name": unlockCommand, "revision": revision})
+		Updates(map[string]any{"execution_id": executionID, "state": "active", "acquired_at": now, "command_name": unlockCommand, "revision": revision, "server_instance_id": s.instance, "heartbeat_at": now})
 	if result.Error != nil {
 		return result.Error
 	}
