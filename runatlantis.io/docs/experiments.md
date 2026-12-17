@@ -219,8 +219,16 @@ of this experiment.
   completion while their execution claim remains held. Active-process interruption
   is deferred. PR closure invalidates pending plans. After a crash, prior claims become uncertain and block new commands
   on the affected PR or API invocation. They never permit automatic Terraform
-  retries. There are no heartbeats or expiring leases in this single-instance
-  implementation.
+  retries.
+- Each server process gets a new instance ID. Claims record the instance that
+  holds them and jobs record the instance that ran them. The server refreshes a
+  heartbeat on claims with live work every 15 seconds, including while it drains
+  for shutdown. A sweep marks an active claim whose heartbeat is older than
+  2 minutes uncertain and seals its open logs as interrupted. An expired claim is
+  never transferred to another command; it needs the stopped-work recovery below.
+  With SQLite the process lock already makes every earlier claim uncertain at
+  startup, so the sweep only finds claims whose own refresh stopped. These
+  intervals are fixed and not configurable.
 - Close cleanup requires the PR's execution claim. If a command owns the claim,
   for example an apply that automerged and is still running post-workflow hooks,
   the close is recorded and the command runs the cleanup when it finishes. A
@@ -256,12 +264,13 @@ Restrict `unlock` to operators who can verify that execution has stopped.
 When team authorization has no rules, any commenter otherwise allowed to run
 commands on the PR can attest. A wildcard grant can also give broad access.
 
-Recovery marks unfinished jobs interrupted, invalidates pending plans and
-acquires recovery ownership in one transaction. The server logs the attesting
-actor. Unlock invalidates unapplied plan status while acquiring ownership, then
-removes saved plan files and releases project reservations. This also discards
-plans when project locking is disabled. Job history and logs remain available. A failed
-recovery write rolls back, and uncertain work never permits automatic retry. If apply
+Recovery also works on a claim whose heartbeat expired. It marks unfinished jobs
+interrupted, invalidates pending plans and acquires recovery ownership in one
+transaction. The server logs the attesting actor. Unlock invalidates unapplied
+plan status while acquiring ownership, then removes saved plan files and releases
+project reservations. This also discards plans when project locking is disabled.
+Job history and logs remain available. A failed recovery write rolls back, and
+uncertain work never permits automatic retry. If apply
 may have changed infrastructure, inspect its outcome and create a fresh plan. Do
 not retry the old saved plan.
 

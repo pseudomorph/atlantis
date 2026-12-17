@@ -20,7 +20,9 @@ Commands own persisted execution claims until completion, and lock, status and
 job writes require the live claim. Startup marks leftover claims uncertain,
 preventing new commands and destructive cleanup for those PRs or API
 invocations: a dead parent does not prove Terraform children stopped. There are
-no heartbeats, expiring leases, or automatic retries. Authorized unlock recovery
+no automatic retries. Claims record the server instance that holds them and get
+a heartbeat while work runs; a sweep marks claims with an expired heartbeat
+uncertain without transferring them. Authorized unlock recovery
 requires an explicit stopped-work attestation. It interrupts unfinished jobs,
 invalidates pending plans and acquires the claim in one transaction. The server
 logs the actor. Close cleanup holds the same claim as command execution. If the
@@ -29,8 +31,19 @@ when it releases the claim. A plan that finishes after a close was recorded
 never becomes pending. A subsequent command uses VCS state to decide whether
 the PR is open.
 
+Each `Store` gets a new server instance ID when it opens. Claims record that
+instance and a heartbeat; jobs record the instance that ran them.
+`RefreshClaimHeartbeats` updates the instance's active claims every
+`ClaimHeartbeatInterval` in one conditional `UPDATE`, so it never revives a claim
+that a sweep or recovery changed. `ExpireClaims` locks each candidate claim,
+rechecks its heartbeat against `ClaimExpiry` in Go, marks it uncertain and seals
+its owner's open logs as interrupted. Recovery treats an active claim with an
+expired heartbeat as uncertain. Expiry never transfers a claim. Heartbeat
+comparisons use database time read by `databaseNow`. With SQLite, startup marks
+claims from every earlier instance uncertain without waiting for expiry.
+
 Run storage tests with `go test -race ./server/core/sqlstore`. PostgreSQL and
-distributed leases are separate follow-up work.
+multi-server execution are separate follow-up work.
 
 Each schema change adds a new numbered file under `migrations/`, and released
 migrations are never edited. An existing database upgrades by applying the newer

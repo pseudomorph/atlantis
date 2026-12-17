@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/core/db/mocks"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
+	"github.com/runatlantis/atlantis/server/events"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
@@ -234,4 +237,54 @@ func TestServerUnlockRecoveryParserGate(t *testing.T) {
 			Equals(t, durable, strings.Contains(help.CommentResponse, "--confirm-stopped"))
 		})
 	}
+}
+
+func TestStorageMaintenanceParticipatesInDraining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		releaseOperation := sync.OnceFunc(func() { close(release) })
+		defer releaseOperation()
+		var calls atomic.Int32
+		s := &Server{Drainer: &events.Drainer{}, storageMaintenance: func() {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+		}}
+		go s.runStorageMaintenance()
+		<-started
+		Equals(t, 1, s.Drainer.GetStatus().InProgressOps)
+		drained := make(chan struct{})
+		go func() { s.Drainer.ShutdownBlocking(); close(drained) }()
+		synctest.Wait()
+		Assert(t, s.Drainer.GetStatus().ShuttingDown, "drain did not close admission")
+		select {
+		case <-drained:
+			t.Fatal("shutdown completed while maintenance was still using storage")
+		default:
+		}
+		s.runStorageMaintenance()
+		Equals(t, int32(1), calls.Load())
+		releaseOperation()
+		<-drained
+		synctest.Wait()
+		Equals(t, 0, s.Drainer.GetStatus().InProgressOps)
+		s.runStorageMaintenance()
+		Equals(t, int32(1), calls.Load())
+	})
+}
+
+func TestStorageHeartbeatContinuesWhileDraining(t *testing.T) {
+	var calls atomic.Int32
+	s := &Server{Drainer: &events.Drainer{}, storageHeartbeat: func() { calls.Add(1) }}
+	Assert(t, s.Drainer.StartOp(), "drainer refused an operation")
+	go s.Drainer.ShutdownBlocking()
+	for !s.Drainer.GetStatus().ShuttingDown {
+		time.Sleep(time.Millisecond)
+	}
+	// Draining commands still hold claims, so their heartbeats must continue.
+	s.runStorageHeartbeat()
+	Equals(t, int32(1), calls.Load())
+	s.Drainer.OpDone()
 }

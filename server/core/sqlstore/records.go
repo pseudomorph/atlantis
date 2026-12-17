@@ -46,6 +46,7 @@ type job struct {
 	ManagedPlan                   bool
 	ID                            string `gorm:"primaryKey"`
 	ExecutionID                   string
+	ServerInstanceID              string
 	RepositoryID, PullID          string
 	ProjectID                     *string
 	Command, SubCommand           string
