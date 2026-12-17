@@ -34,6 +34,7 @@ import (
 	prometheus "github.com/uber-go/tally/v4/prometheus"
 	"github.com/urfave/negroni/v3"
 
+	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/boltdb"
 	cfg "github.com/runatlantis/atlantis/server/core/config"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
@@ -130,6 +131,10 @@ type Server struct {
 	EnableProfilingAPI             bool
 	Experiments                    []string
 	database                       db.Database
+	artifactStore                  artifacts.SnapshotBackend
+	storageMaintenance             func()
+	storageCancel                  context.CancelFunc
+	storageDone                    chan struct{}
 }
 
 // Config holds config for server that isn't passed in by the user.
@@ -574,14 +579,18 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	durableStore, _ := database.(*sqlstore.Store)
 	var execution *events.ExecutionCoordinator
 	var jobService *jobs.Service
+	var artifactService *artifacts.Service
+	var artifactStore artifacts.SnapshotBackend
+	var storageMaintenance func()
 	if durableStore != nil {
-		// A previous server can leave Terraform children running.
-		if err := durableStore.MarkPreviousExecutionsUncertain(); err != nil {
+		storage, err := newStorageRuntime(durableStore, userConfig)
+		if err != nil {
 			_ = database.Close()
 			return nil, err
 		}
-		execution = &events.ExecutionCoordinator{Store: durableStore}
-		jobService = &jobs.Service{Store: durableStore}
+		execution, jobService, artifactService = storage.Execution, storage.Jobs, storage.Artifacts
+		artifactStore = artifactService.Blobs
+		storageMaintenance = storage.Maintain(logger)
 		commitStatusUpdater.ClaimCheck = durableStore.CheckClaim
 	}
 	noOpLocker := locking.NewNoOpLocker()
@@ -756,7 +765,9 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		Router:              router,
 	}
 	var planStore runtime.PlanStore
-	if userConfig.EnableExternalStores {
+	if artifactService != nil {
+		planStore = artifactService
+	} else if userConfig.EnableExternalStores {
 		psCfg := globalCfg.ExternalStores.PlanStore
 		if psCfg.Type == "" {
 			return nil, fmt.Errorf("--enable-external-stores is set but no external_stores.plan_store.type is configured in the server-side repo config")
@@ -871,6 +882,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	projectCommandRunner := &events.DefaultProjectCommandRunner{
 		Jobs:                    jobService,
+		Artifacts:               artifactService,
 		Execution:               execution,
 		VcsClient:               vcsClient,
 		VarFileAllowlistChecker: varFileAllowlistChecker,
@@ -983,6 +995,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		pullReqStatusFetcher,
 		userConfig.PendingApplyStatus,
 	)
+	planCommandRunner.PlanStore = planStore
 
 	applyCommandRunner := events.NewApplyCommandRunner(
 		vcsClient,
@@ -1263,6 +1276,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		EnableProfilingAPI:             userConfig.EnableProfilingAPI,
 		Experiments:                    slices.Clone(userConfig.Experiments),
 		database:                       database,
+		artifactStore:                  artifactStore,
+		storageMaintenance:             storageMaintenance,
 	}
 
 	validate := validator.New(validator.WithRequiredStructEnabled())
@@ -1333,6 +1348,24 @@ func (s *Server) SetupRoutes() {
 
 // Start creates the routes and starts serving traffic.
 func (s *Server) Start() error {
+	if s.storageMaintenance != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.storageCancel = cancel
+		s.storageDone = make(chan struct{})
+		go func() {
+			defer close(s.storageDone)
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					s.runStorageMaintenance()
+				}
+			}
+		}()
+	}
 	s.SetupRoutes()
 
 	n := negroni.New(&negroni.Recovery{
@@ -1396,6 +1429,17 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// runStorageMaintenance participates in the same admission fence as commands.
+func (s *Server) runStorageMaintenance() {
+	if s.Drainer != nil {
+		if !s.Drainer.StartOp() {
+			return
+		}
+		defer s.Drainer.OpDone()
+	}
+	s.storageMaintenance()
+}
+
 // waitForDrain blocks until draining is complete.
 func (s *Server) waitForDrain() {
 	drainComplete := make(chan bool, 1)
@@ -1417,6 +1461,15 @@ func (s *Server) waitForDrain() {
 
 // closeDatabase attempts to close the database, waiting up to the given timeout.
 func (s *Server) closeDatabase(timeout time.Duration) error {
+	if s.storageCancel != nil {
+		s.storageCancel()
+		select {
+		case <-s.storageDone:
+		case <-time.After(timeout):
+			return fmt.Errorf("storage maintenance did not stop before timeout")
+		}
+	}
+
 	if s.database == nil {
 		return nil
 	}
@@ -1428,6 +1481,9 @@ func (s *Server) closeDatabase(timeout time.Duration) error {
 	}()
 	select {
 	case err := <-done:
+		if s.artifactStore != nil {
+			err = errors.Join(err, s.artifactStore.Close())
+		}
 		return err
 	case <-time.After(timeout):
 		return fmt.Errorf("database close timed out after %s", timeout)

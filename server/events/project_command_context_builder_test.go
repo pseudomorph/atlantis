@@ -57,10 +57,12 @@ func TestProjectCommandContextBuilder_PullStatus(t *testing.T) {
 		When(mockCommentBuilder.BuildApplyComment(projRepoRelDir, projWorkspace, projName, false, "")).ThenReturn(expectedApplyCmt)
 
 		pullStatus.Projects = []models.ProjectStatus{
+			{Status: models.ErroredPlanStatus, ProjectName: projName, RepoRelDir: projRepoRelDir, Workspace: "staging"},
 			{
 				Status:      models.ErroredPolicyCheckStatus,
 				ProjectName: "project1",
 				RepoRelDir:  "dir1",
+				Workspace:   projWorkspace,
 			},
 		}
 
@@ -73,6 +75,7 @@ func TestProjectCommandContextBuilder_PullStatus(t *testing.T) {
 		When(mockCommentBuilder.BuildPlanComment(projRepoRelDir, projWorkspace, "", []string{})).ThenReturn(expectedPlanCmt)
 		When(mockCommentBuilder.BuildApplyComment(projRepoRelDir, projWorkspace, "", false, "")).ThenReturn(expectedApplyCmt)
 		pullStatus.Projects = []models.ProjectStatus{
+			{Status: models.ErroredPlanStatus, RepoRelDir: projRepoRelDir, Workspace: "staging"},
 			{
 				Status:     models.ErroredPlanStatus,
 				RepoRelDir: "dir2",
@@ -80,6 +83,7 @@ func TestProjectCommandContextBuilder_PullStatus(t *testing.T) {
 			{
 				Status:     models.ErroredPolicyCheckStatus,
 				RepoRelDir: "dir1",
+				Workspace:  projWorkspace,
 			},
 		}
 
