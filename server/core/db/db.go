@@ -109,6 +109,7 @@ type JobReader interface {
 
 type JobStore interface {
 	JobReader
+	OpenPullJobs() ([]models.JobSummary, error)
 	StartJob(models.Job) error
 	StartPlan(string) error
 	MarkJobMutating(string) error
