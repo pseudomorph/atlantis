@@ -14,10 +14,14 @@ type ProjectResult struct {
 	Workspace         string
 	ProjectName       string
 	SilencePRComments []string
+	// PlanDiscarded marks a successful plan whose artifact is no longer eligible for apply.
+	PlanDiscarded bool
 }
 
 // ProjectCommandOutput is the output of a plan/policy_check/apply for a specific project.
 type ProjectCommandOutput struct {
+	// JobID is emitted only for durable executions.
+	JobID              string `json:"job_id,omitempty"`
 	Error              error
 	Failure            string
 	PlanSuccess        *models.PlanSuccess
@@ -31,7 +35,7 @@ type ProjectCommandOutput struct {
 
 // CommitStatus returns the vcs commit status of this project result.
 func (p ProjectResult) CommitStatus() models.CommitStatus {
-	if p.Error != nil {
+	if p.PlanDiscarded || p.Error != nil {
 		return models.FailedCommitStatus
 	}
 	if p.Failure != "" {
@@ -63,6 +67,9 @@ func (p ProjectResult) PlanStatus() models.ProjectPlanStatus {
 	switch p.Command {
 
 	case Plan:
+		if p.PlanDiscarded {
+			return models.DiscardedPlanStatus
+		}
 		if p.Error != nil {
 			return models.ErroredPlanStatus
 		} else if p.Failure != "" {
@@ -106,7 +113,7 @@ func (p ProjectResult) PlanStatus() models.ProjectPlanStatus {
 // it once the plan has been applied or discarded.
 func (p ProjectResult) PlanHashAfterMerge(existing string) string {
 	if p.Command == Plan {
-		if p.PlanSuccess == nil || p.Error != nil || p.Failure != "" {
+		if p.PlanDiscarded || p.PlanSuccess == nil || p.Error != nil || p.Failure != "" {
 			return ""
 		}
 		return p.PlanSuccess.PlanHash

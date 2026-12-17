@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/hashicorp/go-version"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime/models"
 )
 
@@ -117,10 +118,11 @@ func NewExecutionVersionLayeredLoadingCache(
 	binaryName string,
 	versionRootDir string,
 	loader func(v *version.Version, destPath string) (models.FilePath, error),
+	excludedEnv ...string,
 ) ExecutionVersionCache {
 
 	diskLayer := &ExecutionVersionDiskLayer{
-		exec:           models.LocalExec{},
+		exec:           models.LocalExec{ChildEnv: execenv.Filter(excludedEnv)},
 		versionRootDir: models.LocalFilePath(versionRootDir),
 		keySerializer:  &DefaultDiskLookupKeySerializer{binaryName: binaryName},
 		loader:         loader,

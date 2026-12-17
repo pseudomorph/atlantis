@@ -21,10 +21,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/runatlantis/atlantis/server/core/db"
+
 	"github.com/go-playground/validator/v10"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/drift"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/locking"
 	"github.com/runatlantis/atlantis/server/events"
 	"github.com/runatlantis/atlantis/server/events/command"
@@ -42,6 +46,8 @@ var nonPRPullCounter atomic.Int64
 var apiErrorURLCredentialRE = regexp.MustCompile(`(?i)(https?://)([^\s/@]+:)?[^\s/@]+@`)
 
 type APIController struct {
+	ChildEnv                        execenv.Filter
+	Execution                       *events.ExecutionCoordinator
 	APISecret                       []byte
 	Locker                          locking.Locker `validate:"required"`
 	DriftStorage                    drift.Storage
@@ -107,8 +113,15 @@ func (a *APIController) getAPIMiddleware() *APIMiddleware {
 	return a.apiMiddleware
 }
 
-func nextNonPRPullNum() int {
-	return -int((time.Now().UnixNano() & 0x3fffffff) + nonPRPullCounter.Add(1))
+// nextNonPRPullNum returns a synthetic pull number for an API invocation.
+// Durable storage keys records by it, reserves candidates before use and retries
+// collisions, so it uses 63 random bits; the legacy clock-derived value wraps
+// about once a second.
+func (a *APIController) nextNonPRPullNum() int {
+	if a.Execution == nil {
+		return -int((time.Now().UnixNano() & 0x3fffffff) + nonPRPullCounter.Add(1))
+	}
+	return a.Execution.NextAPIPullNumber()
 }
 
 func (a *APIController) lockFullDriftDetection(repository, vcsType, ref, baseBranch string) func() {
@@ -125,11 +138,41 @@ func (a *APIController) lockFullDriftDetection(repository, vcsType, ref, baseBra
 }
 
 func (a *APIController) cleanupNonPRWorkingDir(ctx *command.Context) {
+	if ctx.Pull.Execution != nil {
+		defer ctx.Pull.Execution.Close()
+		if a.Execution.Store.CheckExecutionStopped(ctx.Pull) != nil {
+			return
+		}
+	}
+
 	if ctx.Pull.Num >= 0 {
 		return
 	}
 	if err := a.WorkingDir.Delete(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull); err != nil {
 		ctx.Log.Warn("cleaning up API working directory: %s", err)
+	}
+}
+
+// PR reservations belong to the PR, not to the API request that happened to use them.
+func (a *APIController) cleanupProjectLocks(ctx *command.Context) {
+	if a.Execution != nil {
+		if ctx.Pull.Num >= 0 {
+			return
+		}
+		if err := a.Execution.Store.CheckExecutionStopped(ctx.Pull); err != nil {
+			ctx.Log.Err("retaining API project reservations: %v", err)
+			return
+		}
+	}
+	// Durable reservations are keyed by the base repository identity. Legacy
+	// stores keep their existing head repository unlock; moving them to the
+	// base repository is a separate fix.
+	repo := ctx.HeadRepo
+	if a.Execution != nil {
+		repo = ctx.Pull.BaseRepo
+	}
+	if _, err := a.Locker.UnlockByPull(repo, ctx.Pull.Num); err != nil {
+		ctx.Log.Err("releasing API project reservations: %v", err)
 	}
 }
 
@@ -306,7 +349,7 @@ func (a *APIController) Plan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ctx.CommandSkipped {
-		defer a.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+		defer a.cleanupProjectLocks(ctx)
 	}
 
 	statusCode := http.StatusOK
@@ -343,7 +386,7 @@ func (a *APIController) Apply(w http.ResponseWriter, r *http.Request) {
 		responder.writeJSON(w, http.StatusOK, result)
 		return
 	}
-	defer a.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+	defer a.cleanupProjectLocks(ctx)
 
 	// The API apply endpoint runs plan first. Refresh PR status afterward so
 	// apply requirements evaluate the VCS state the plan phase just produced.
@@ -367,6 +410,7 @@ func (a *APIController) Apply(w http.ResponseWriter, r *http.Request) {
 // LockDetail is deprecated - use LockDetailAPI instead.
 // Kept for backwards compatibility during migration.
 type LockDetail struct {
+	JobID           string `json:"job_id,omitempty"`
 	Name            string
 	ProjectName     string
 	ProjectRepo     string
@@ -376,6 +420,77 @@ type LockDetail struct {
 	User            string
 	Workspace       string
 	Time            time.Time
+}
+
+// UnlockJob abandons the non-PR API invocation containing a durable job. It does
+// not retry Terraform, unlock active processes, or create a replacement invocation.
+func (a *APIController) UnlockJob(w http.ResponseWriter, r *http.Request) {
+	middleware := a.getAPIMiddleware()
+	if !middleware.RequireAuth(w, r) {
+		return
+	}
+	responder := middleware.Responder
+	if a.Execution == nil {
+		responder.ServiceUnavailable(w, r, "durable execution recovery is disabled")
+		return
+	}
+	id := mux.Vars(r)["job-id"]
+	if _, err := uuid.Parse(id); err != nil {
+		responder.Error(w, r, http.StatusBadRequest, NewAPIError(ErrCodeValidation, "job-id must be a UUID"))
+		return
+	}
+	var request struct {
+		ConfirmStopped bool `json:"confirm_stopped"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		responder.Error(w, r, http.StatusBadRequest, NewAPIError(ErrCodeValidation, "expected a JSON stopped-work attestation"))
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF || !request.ConfirmStopped {
+		responder.Error(w, r, http.StatusBadRequest, NewAPIError(ErrCodeValidation, "confirm_stopped must be true after independently verifying all execution has stopped"))
+		return
+	}
+	reader, ok := a.Execution.Store.(db.JobReader)
+	if !ok {
+		responder.ServiceUnavailable(w, r, "durable job recovery is unavailable")
+		return
+	}
+	job, err := reader.Job(id)
+	if err != nil {
+		responder.InternalError(w, r, err)
+		return
+	}
+	if job == nil {
+		responder.NotFound(w, r, "job not found")
+		return
+	}
+	if job.Pull.Num >= 0 {
+		responder.Error(w, r, http.StatusConflict, NewAPIError(ErrCodeConflict, "use atlantis unlock on the associated PR"))
+		return
+	}
+	if a.RepoAllowlistChecker == nil || !a.RepoAllowlistChecker.IsAllowlisted(job.Pull.BaseRepo.FullName, job.Pull.BaseRepo.VCSHost.Hostname) {
+		responder.Forbidden(w, r, "repository is not allowlisted")
+		return
+	}
+	pull, release, err := a.Execution.RecoverAPIJob(id, "api-token", a.Logger)
+	if err != nil {
+		responder.Error(w, r, http.StatusConflict, NewAPIError(ErrCodeConflict, err.Error()))
+		return
+	}
+	defer release()
+	if err := a.WorkingDir.Delete(a.Logger, pull.BaseRepo, pull); err != nil {
+		responder.InternalError(w, r, err)
+		return
+	}
+	locks, err := a.Locker.UnlockByPull(pull.BaseRepo, pull.Num)
+	if err != nil {
+		responder.InternalError(w, r, err)
+		return
+	}
+	responder.Success(w, r, http.StatusOK, map[string]any{"job_id": id, "released_reservations": len(locks)})
 }
 
 // ListLocksResult is deprecated - use ListLocksResultAPI instead.
@@ -393,7 +508,7 @@ func (a *APIController) ListLocks(w http.ResponseWriter, r *http.Request) {
 	middleware := a.getAPIMiddleware()
 	responder := middleware.Responder
 
-	if len(a.APISecret) > 0 && !middleware.RequireAuth(w, r) {
+	if (len(a.APISecret) > 0 || a.Execution != nil) && !middleware.RequireAuth(w, r) {
 		return
 	}
 
@@ -405,7 +520,20 @@ func (a *APIController) ListLocks(w http.ResponseWriter, r *http.Request) {
 
 	result := ListLocksResult{}
 	for name, lock := range locks {
-		result.Locks = append(result.Locks, LockDetail{
+		jobID := ""
+		if a.Execution != nil && lock.Pull.Num < 0 {
+			if reader, ok := a.Execution.Store.(interface {
+				RecoveryJob(models.Repo, int) (string, error)
+			}); ok {
+				var err error
+				jobID, err = reader.RecoveryJob(lock.Pull.BaseRepo, lock.Pull.Num)
+				if err != nil {
+					responder.InternalError(w, r, err)
+					return
+				}
+			}
+		}
+		result.Locks = append(result.Locks, LockDetail{JobID: jobID,
 			Name:            name,
 			ProjectName:     lock.Project.ProjectName,
 			ProjectRepo:     lock.Project.RepoFullName,
@@ -523,7 +651,30 @@ func (a *APIController) DriftStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (err error) {
-	if ctx.Pull.Num < 0 {
+	if a.Execution != nil && ctx.Pull.Num > 0 && a.LivePullHeadFetcher != nil {
+		live, err := a.LivePullHeadFetcher.GetLivePullIdentity(command.ProjectContext{Pull: ctx.Pull, Log: ctx.Log})
+		if err != nil {
+			return fmt.Errorf("verifying current API pull request: %w", err)
+		}
+		if live.State != models.OpenPullState {
+			return fmt.Errorf("pull request is closed")
+		}
+		ctx.Pull.State = live.State
+		ctx.Pull.HeadCommit = live.HeadCommit
+		ctx.Pull.URL, ctx.Pull.Author = live.URL, live.Author
+		if ctx.Pull.BaseBranch == "" {
+			ctx.Pull.BaseBranch = live.BaseBranch
+		}
+	}
+
+	cleanupOnError := ctx.Pull.Num < 0
+	if a.Execution != nil && ctx.Pull.Execution == nil {
+		if _, err := a.Execution.Acquire(ctx, cmdName); err != nil {
+			return err
+		}
+		cleanupOnError = true
+	}
+	if cleanupOnError {
 		defer func() {
 			if err != nil {
 				a.cleanupNonPRWorkingDir(ctx)
@@ -535,7 +686,7 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 	baseRepo := ctx.Pull.BaseRepo
 	headRepo := ctx.HeadRepo
 
-	unlockFn, err := a.WorkingDirLocker.TryLock(baseRepo.FullName, pull.Num, events.DefaultWorkspace, events.DefaultRepoRelDir, "", cmdName, events.WorkingDirLockMetadataForPull(pull))
+	unlockFn, err := a.WorkingDirLocker.TryLock(events.WorkingDirectoryRepoKey(baseRepo), pull.Num, events.DefaultWorkspace, events.DefaultRepoRelDir, "", cmdName, events.WorkingDirLockMetadataForPull(pull))
 	if err != nil {
 		return err
 	}
@@ -554,13 +705,13 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 		return sanitizeAPIError(ctx, err)
 	}
 
-	if err := resolveAPIHeadCommit(ctx, repoDir, checkoutMergeEnabled(a.WorkingDir)); err != nil {
+	if err := resolveAPIHeadCommit(ctx, repoDir, checkoutMergeEnabled(a.WorkingDir), a.ChildEnv...); err != nil {
 		return sanitizeAPIError(ctx, err)
 	}
 	if ctx.Pull.Num > 0 && (ctx.Pull.HeadCommit != headBeforeResolve || ctx.Pull.BaseBranch != baseBeforeResolve) {
 		a.populatePullRequestStatus(ctx)
 	}
-	return sanitizeAPIError(ctx, verifyNonPRBaseBranchReachability(ctx, repoDir))
+	return sanitizeAPIError(ctx, verifyNonPRBaseBranchReachability(ctx, repoDir, a.ChildEnv...))
 }
 
 func (a *APIController) seedAPIPrBaseBranch(ctx *command.Context) error {
@@ -589,7 +740,7 @@ func resolveNonPRHeadCommit(ctx *command.Context, repoDir string) error {
 	return resolveAPIHeadCommit(ctx, repoDir, false)
 }
 
-func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bool) error {
+func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bool, excludedEnv ...string) error {
 	if repoDir == "" {
 		return nil
 	}
@@ -601,12 +752,12 @@ func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bo
 	}
 
 	if ctx.Pull.Num > 0 && checkoutMerge {
-		if headCommit, err := checkedOutAPICommit(repoDir, "HEAD^2"); err == nil && headCommit != "" {
+		if headCommit, err := checkedOutAPICommit(repoDir, "HEAD^2", excludedEnv); err == nil && headCommit != "" {
 			ctx.Pull.HeadCommit = headCommit
 			return nil
 		}
 	}
-	headCommit, err := checkedOutAPICommit(repoDir, "HEAD")
+	headCommit, err := checkedOutAPICommit(repoDir, "HEAD", excludedEnv)
 	if err != nil {
 		return err
 	}
@@ -621,9 +772,10 @@ func checkoutMergeEnabled(workingDir events.WorkingDir) bool {
 	return ok && checkoutMerge.CheckoutMergeEnabled()
 }
 
-func checkedOutAPICommit(repoDir string, ref string) (string, error) {
+func checkedOutAPICommit(repoDir string, ref string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "rev-parse", ref) // nolint: gosec
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("resolving checked out API ref %q: %s: %w", ref, strings.TrimSpace(string(output)), err)
@@ -635,7 +787,7 @@ func checkedOutAPICommit(repoDir string, ref string) (string, error) {
 	return headCommit, nil
 }
 
-func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string) error {
+func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string, excludedEnv ...string) error {
 	if ctx.Pull.Num > 0 || repoDir == "" {
 		return nil
 	}
@@ -659,19 +811,19 @@ func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string) err
 	}
 	remoteBaseRef := "refs/remotes/origin/" + baseRef
 	fetchRef := fmt.Sprintf("+refs/heads/%s:%s", baseRef, remoteBaseRef)
-	if output, err := fetchAPIBaseBranch(repoDir, fetchRef); err != nil {
+	if output, err := fetchAPIBaseBranch(repoDir, fetchRef, excludedEnv); err != nil {
 		return fmt.Errorf("verifying API base branch %q: %s: %w", baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
-	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef); err == nil {
+	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef, excludedEnv); err == nil {
 		return nil
 	} else if !isShallowGitRepo(repoDir) {
 		return fmt.Errorf("checked out API ref %q at commit %s is not reachable from base_branch %q: %s: %w", headRef, ctx.Pull.HeadCommit, baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
 
-	if _, err := unshallowAPIBaseBranch(repoDir, fetchRef); err != nil {
+	if _, err := unshallowAPIBaseBranch(repoDir, fetchRef, excludedEnv); err != nil {
 		ctx.Log.Debug("unable to unshallow API checkout while verifying base branch: %v", sanitizeAPIError(ctx, err))
 	}
-	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef); err != nil {
+	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef, excludedEnv); err != nil {
 		return fmt.Errorf("checked out API ref %q at commit %s is not reachable from base_branch %q: %s: %w", headRef, ctx.Pull.HeadCommit, baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
 	return nil
@@ -690,23 +842,26 @@ func isShallowGitRepo(repoDir string) bool {
 	return err == nil
 }
 
-func fetchAPIBaseBranch(repoDir string, fetchRef string) (string, error) {
+func fetchAPIBaseBranch(repoDir string, fetchRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "fetch", "origin", "--", fetchRef) //nolint:gosec // fetchRef is constructed from a validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
 
-func unshallowAPIBaseBranch(repoDir string, fetchRef string) (string, error) {
+func unshallowAPIBaseBranch(repoDir string, fetchRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "fetch", "--unshallow", "origin", "--", fetchRef) //nolint:gosec // fetchRef is constructed from a validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
 
-func checkedOutCommitReachableFromAPIBase(repoDir string, headCommit string, remoteBaseRef string) (string, error) {
+func checkedOutCommitReachableFromAPIBase(repoDir string, headCommit string, remoteBaseRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "merge-base", "--is-ancestor", headCommit, remoteBaseRef) //nolint:gosec // refs are resolved from the checked-out commit and validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
@@ -716,7 +871,7 @@ func (a *APIController) apiPlan(request *APIRequest, ctx *command.Context) (_ *c
 	// some plans ran would leave their project locks behind.
 	defer func() {
 		if err != nil && !ctx.CommandSkipped {
-			a.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+			a.cleanupProjectLocks(ctx)
 		}
 	}()
 
@@ -958,7 +1113,7 @@ func (a *APIController) validateNonPRAPIRefUnchanged(ctx *command.Context) error
 		Log:  ctx.Log,
 		Pull: ctx.Pull,
 		API:  ctx.API,
-	}, repoDir))
+	}, repoDir, a.ChildEnv...))
 }
 
 func (a *APIController) publishDeferredApplyStatuses(projectCmds []command.ProjectContext, result *command.Result, status models.CommitStatus) {
@@ -1156,7 +1311,7 @@ func (a *APIController) apiParseAndValidate(r *http.Request) (*APIRequest, *comm
 	pullNum := request.PR
 	syntheticNonPR := request.PR <= 0
 	if syntheticNonPR {
-		pullNum = nextNonPRPullNum()
+		pullNum = a.nextNonPRPullNum()
 	}
 
 	baseBranch := apiRequestBaseBranch(request.Ref, request.BaseBranch)
@@ -1184,8 +1339,11 @@ func (a *APIController) apiParseAndValidate(r *http.Request) (*APIRequest, *comm
 		SortByExecutionOrder:      true,
 		ExactProjectNameMatching:  true,
 	}
-	a.populatePullRequestStatus(ctx)
-	a.populatePullStatus(ctx)
+	// Durable synthetic invocations have no VCS pull request or stored status.
+	if a.Execution == nil || !syntheticNonPR {
+		a.populatePullRequestStatus(ctx)
+		a.populatePullStatus(ctx)
+	}
 	return &request, ctx, http.StatusOK, nil
 }
 
@@ -1359,7 +1517,7 @@ func (e *apiRemediationExecutor) ExecutePlan(repository, ref, vcsType, projectNa
 	ctx := &command.Context{
 		HeadRepo: e.baseRepo,
 		Pull: models.PullRequest{
-			Num:                      nextNonPRPullNum(), // Synthetic non-PR workflow ID.
+			Num:                      e.controller.nextNonPRPullNum(), // Synthetic non-PR workflow ID.
 			BaseBranch:               e.baseBranchForRef(ref),
 			HeadBranch:               ref,
 			HeadCommit:               ref,
@@ -1401,7 +1559,7 @@ func (e *apiRemediationExecutor) ExecutePlan(repository, ref, vcsType, projectNa
 	if err != nil {
 		return "", nil, err
 	}
-	defer e.controller.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+	defer e.controller.cleanupProjectLocks(ctx)
 
 	output, driftSummary := planRemediationOutput(result)
 
@@ -1434,7 +1592,7 @@ func (e *apiRemediationExecutor) ExecuteApplyProjects(repository, ref, vcsType s
 	ctx := &command.Context{
 		HeadRepo: e.baseRepo,
 		Pull: models.PullRequest{
-			Num:                      nextNonPRPullNum(), // Synthetic non-PR workflow ID.
+			Num:                      e.controller.nextNonPRPullNum(), // Synthetic non-PR workflow ID.
 			BaseBranch:               e.baseBranchForRef(ref),
 			HeadBranch:               ref,
 			HeadCommit:               ref,
@@ -1481,7 +1639,7 @@ func (e *apiRemediationExecutor) ExecuteApplyProjects(repository, ref, vcsType s
 	if err != nil {
 		return nil, fmt.Errorf("plan failed: %w", err)
 	}
-	defer e.controller.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+	defer e.controller.cleanupProjectLocks(ctx)
 
 	remediationResults := projectRemediationResultsFromPlan(projects, planResult)
 	if planResult.HasErrors() {
@@ -1528,7 +1686,7 @@ func (e *apiRemediationExecutor) ExecuteApply(repository, ref, vcsType, projectN
 	ctx := &command.Context{
 		HeadRepo: e.baseRepo,
 		Pull: models.PullRequest{
-			Num:                      nextNonPRPullNum(), // Synthetic non-PR workflow ID.
+			Num:                      e.controller.nextNonPRPullNum(), // Synthetic non-PR workflow ID.
 			BaseBranch:               e.baseBranchForRef(ref),
 			HeadBranch:               ref,
 			HeadCommit:               ref,
@@ -1576,7 +1734,7 @@ func (e *apiRemediationExecutor) ExecuteApply(repository, ref, vcsType, projectN
 	if err != nil {
 		return "", fmt.Errorf("plan failed: %w", err)
 	}
-	defer e.controller.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+	defer e.controller.cleanupProjectLocks(ctx)
 	if planResult.HasErrors() {
 		output, _ := planRemediationOutput(planResult)
 		return output.String(), fmt.Errorf("plan had errors")
@@ -2266,7 +2424,7 @@ func (a *APIController) DetectDrift(w http.ResponseWriter, r *http.Request) {
 	ctx := &command.Context{
 		HeadRepo: baseRepo,
 		Pull: models.PullRequest{
-			Num:                      nextNonPRPullNum(), // Synthetic non-PR workflow ID.
+			Num:                      a.nextNonPRPullNum(), // Synthetic non-PR workflow ID.
 			BaseBranch:               normalizedBaseBranch,
 			HeadBranch:               normalizedRef,
 			HeadCommit:               request.Ref,
@@ -2315,7 +2473,7 @@ func (a *APIController) DetectDrift(w http.ResponseWriter, r *http.Request) {
 		responder.InternalError(w, r, err)
 		return
 	}
-	defer a.Locker.UnlockByPull(ctx.HeadRepo, ctx.Pull.Num) // nolint: errcheck
+	defer a.cleanupProjectLocks(ctx)
 
 	// Process results and store drift data
 	detectionResult := models.NewDriftDetectionResult(request.Repository)

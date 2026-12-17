@@ -10,6 +10,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// Now supplies database time to maintenance that runs outside a storage transaction.
+func (s *Store) Now() (time.Time, error) { return databaseNow(s.db) }
+
 // databaseNow reads wall-clock time on the current connection, including after a lock wait.
 // Call explicitly; a query from GORM's NowFunc would re-enter SQLite's single connection.
 func databaseNow(tx *gorm.DB) (time.Time, error) {
@@ -17,6 +20,9 @@ func databaseNow(tx *gorm.DB) (time.Time, error) {
 	switch dialect := tx.Name(); dialect {
 	case "sqlite":
 		query = "SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')"
+	case "postgres":
+		// now() is fixed at transaction start; clock_timestamp() follows lock waits.
+		query = "SELECT clock_timestamp()"
 	default:
 		return time.Time{}, fmt.Errorf("unsupported database clock %q", dialect)
 	}

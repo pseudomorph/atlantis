@@ -12,6 +12,7 @@ import (
 
 	version "github.com/hashicorp/go-version"
 	. "github.com/petergtz/pegomock/v4"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	runtimemodels "github.com/runatlantis/atlantis/server/core/runtime/models"
 	"github.com/runatlantis/atlantis/server/core/terraform"
 	terraform_mocks "github.com/runatlantis/atlantis/server/core/terraform/mocks"
@@ -700,4 +701,31 @@ func TestDefaultClient_PrepCmd_ExpandsConfiguredExtraArgs(t *testing.T) {
 	// not reach the logs or a pull request comment.
 	Assert(t, strings.Contains(display, "$WORKSPACE"),
 		"display should keep the unexpanded reference, got %q", display)
+}
+
+func TestDefaultClient_FiltersServerCredentialBeforeExpansionAndExecution(t *testing.T) {
+	t.Setenv("ATLANTIS_TEST_CHILD_DSN", "test-dsn")
+	t.Setenv("ATLANTIS_TEST_CHILD_DSN_OTHER", "preserved")
+	childEnv := execenv.Filter{"ATLANTIS_TEST_CHILD_DSN"}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "terraform")
+	Ok(t, os.WriteFile(binary, []byte(`#!/bin/sh
+test -z "${ATLANTIS_TEST_CHILD_DSN+x}" || exit 1
+if [ "$1" = version ]; then
+  printf 'Terraform v1.2.3\n'
+else
+  printf '%s|%s\n' "$2" "$ATLANTIS_TEST_CHILD_DSN_OTHER"
+fi
+`), 0700))
+	v, err := getVersion(binary, "terraform", childEnv)
+	Ok(t, err)
+	client := &DefaultClient{defaultVersion: v, overrideTF: binary, childEnv: childEnv}
+	extra := "-var=dsn=$ATLANTIS_TEST_CHILD_DSN"
+	ctx := command.ProjectContext{Log: logging.NewNoopLogger(t), ExpandableArgs: []string{extra}}
+	distribution := terraform.NewDistributionTerraformWithDownloader(nil)
+	out, err := client.RunCommandWithVersion(ctx, dir, []string{"validate", extra},
+		map[string]string{"ATLANTIS_TEST_CHILD_DSN": "workflow override"}, distribution, v, "default")
+	Ok(t, err)
+	Equals(t, "-var=dsn=|preserved\n", out)
+	Equals(t, "test-dsn", os.Getenv("ATLANTIS_TEST_CHILD_DSN"))
 }

@@ -4,12 +4,14 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/jobs"
 )
@@ -20,10 +22,19 @@ type PostWorkflowHookRunner interface {
 }
 
 type DefaultPostWorkflowHookRunner struct {
+	ChildEnv      execenv.Filter
+	Jobs          *jobs.Service
 	OutputHandler jobs.ProjectCommandOutputHandler
 }
 
-func (wh DefaultPostWorkflowHookRunner) Run(ctx models.WorkflowHookCommandContext, command string, shell string, shellArgs string, path string) (string, string, error) {
+func (wh DefaultPostWorkflowHookRunner) Run(ctx models.WorkflowHookCommandContext, command string, shell string, shellArgs string, path string) (output, status string, err error) {
+	if wh.Jobs != nil {
+		if err = wh.Jobs.BeginHook(ctx); err != nil {
+			return "", "", err
+		}
+		defer func() { err = errors.Join(err, wh.Jobs.FinishHook(ctx.HookID, err)) }()
+	}
+
 	outputFilePath := filepath.Join(path, "OUTPUT_STATUS_FILE")
 
 	shellArgsSlice := append(strings.Split(shellArgs, " "), command)
@@ -56,7 +67,7 @@ func (wh DefaultPostWorkflowHookRunner) Run(ctx models.WorkflowHookCommandContex
 		finalEnvVars = append(finalEnvVars, fmt.Sprintf("%s=%s", key, val))
 	}
 
-	cmd.Env = finalEnvVars
+	cmd.Env = wh.ChildEnv.Apply(finalEnvVars)
 	out, err := cmd.CombinedOutput()
 
 	outString := strings.ReplaceAll(string(out), "\n", "\r\n")

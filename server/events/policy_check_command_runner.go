@@ -68,6 +68,8 @@ func (p *PolicyCheckCommandRunner) Run(ctx *command.Context, cmds []command.Proj
 		result = runProjectCmds(cmds, p.prjCmdRunner.PolicyCheck)
 	}
 
+	ctx.CommandHasErrors = ctx.CommandHasErrors || result.HasErrors()
+
 	// Quiet policy checks unless there's an error
 	if result.HasErrors() || !p.quietPolicyChecks {
 		p.pullUpdater.updatePull(ctx, PolicyCheckCommand{}, result)
@@ -75,6 +77,7 @@ func (p *PolicyCheckCommandRunner) Run(ctx *command.Context, cmds []command.Proj
 
 	pullStatus, err := p.dbUpdater.updateDB(ctx, ctx.Pull, result.ProjectResults)
 	if err != nil {
+		ctx.CommandHasErrors = true
 		ctx.Log.Err("writing results: %s", err)
 	}
 

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/go-getter/v2"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 
 	version "github.com/hashicorp/go-version"
 
@@ -38,8 +39,8 @@ type Arg struct {
 	Option string
 }
 
-func (a Arg) build(env map[string]string) []string {
-	return append([]string{a.Option}, splitConfiguredArg(a.Param, env)...)
+func (a Arg) build(env map[string]string, childEnv execenv.Filter) []string {
+	return append([]string{a.Option}, splitConfiguredArg(a.Param, env, childEnv)...)
 }
 
 type configuredArgQuote uint8
@@ -60,8 +61,11 @@ const (
 // expanded value remains within its source argument even when it contains
 // whitespace. A malformed value is passed through as one literal argument
 // because its expansion intent cannot be determined safely.
-func splitConfiguredArg(value string, env map[string]string) []string {
+func splitConfiguredArg(value string, env map[string]string, childEnv execenv.Filter) []string {
 	lookup := func(key string) string {
+		if childEnv.Excludes(key) {
+			return ""
+		}
 		// LocalExec appends the process environment after workflow values,
 		// and exec.Cmd resolves duplicates in favor of the later entry.
 		if val, ok := os.LookupEnv(key); ok {
@@ -177,7 +181,8 @@ type ConftestTestCommandArgs struct {
 	// Env are the environment variables the conftest process will receive.
 	// Administrator-configured values are expanded against them, since the
 	// previous shell-based command line expanded them too.
-	Env map[string]string
+	Env      map[string]string
+	childEnv execenv.Filter
 }
 
 func (c ConftestTestCommandArgs) build() ([]string, error) {
@@ -190,7 +195,7 @@ func (c ConftestTestCommandArgs) build() ([]string, error) {
 	commandArgs := []string{c.Command, "test"}
 
 	for _, a := range c.PolicyArgs {
-		commandArgs = append(commandArgs, a.build(c.Env)...)
+		commandArgs = append(commandArgs, a.build(c.Env, c.childEnv)...)
 	}
 
 	// add hardcoded options
@@ -198,7 +203,7 @@ func (c ConftestTestCommandArgs) build() ([]string, error) {
 
 	// add extra args provided through server config
 	for _, extraArg := range c.ExtraArgs {
-		commandArgs = append(commandArgs, splitConfiguredArg(extraArg, c.Env)...)
+		commandArgs = append(commandArgs, splitConfiguredArg(extraArg, c.Env, c.childEnv)...)
 	}
 
 	return commandArgs, nil
@@ -284,9 +289,10 @@ type ConfTestExecutorWorkflow struct {
 	VersionCache           cache.ExecutionVersionCache
 	DefaultConftestVersion *version.Version
 	Exec                   runtime_models.Exec
+	childEnv               execenv.Filter
 }
 
-func NewConfTestExecutorWorkflow(log logging.SimpleLogging, versionRootDir string, conftestDownloder Downloader) *ConfTestExecutorWorkflow {
+func NewConfTestExecutorWorkflow(log logging.SimpleLogging, versionRootDir string, conftestDownloder Downloader, excludedEnv ...string) *ConfTestExecutorWorkflow {
 	downloader := ConfTestVersionDownloader{
 		downloader: conftestDownloder,
 	}
@@ -301,15 +307,17 @@ func NewConfTestExecutorWorkflow(log logging.SimpleLogging, versionRootDir strin
 		conftestBinaryName,
 		versionRootDir,
 		downloader.downloadConfTestVersion,
+		excludedEnv...,
 	)
 
 	return &ConfTestExecutorWorkflow{
+		childEnv:               execenv.Filter(excludedEnv),
 		VersionCache:           versionCache,
 		DefaultConftestVersion: version,
 		SourceResolver: &SourceResolverProxy{
 			localSourceResolver: &LocalSourceResolver{},
 		},
-		Exec: runtime_models.LocalExec{},
+		Exec: runtime_models.LocalExec{ChildEnv: execenv.Filter(excludedEnv)},
 	}
 }
 
@@ -335,6 +343,7 @@ func (c *ConfTestExecutorWorkflow) Run(ctx command.ProjectContext, executablePat
 			InputFile:  inputFile,
 			Command:    executablePath,
 			Env:        envs,
+			childEnv:   c.childEnv,
 		}
 
 		serializedArgs, _ := args.build()
