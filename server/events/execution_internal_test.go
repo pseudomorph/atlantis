@@ -244,3 +244,51 @@ func TestCloseDuringExecutionRunsCleanupOnceAtRelease(t *testing.T) {
 	Ok(t, finish())
 	Equals(t, 2, len(cleanups))
 }
+
+type checkoutRecorder struct {
+	WorkingDir
+	present   bool
+	deleteErr error
+	deletes   int
+}
+
+func (c *checkoutRecorder) GetPullDir(models.Repo, models.PullRequest) (string, error) {
+	if !c.present {
+		return "", os.ErrNotExist
+	}
+	return "checkout", nil
+}
+
+func (c *checkoutRecorder) Delete(logging.SimpleLogging, models.Repo, models.PullRequest) error {
+	c.deletes++
+	if c.deleteErr != nil {
+		return c.deleteErr
+	}
+	c.present = false
+	return nil
+}
+
+func TestCheckoutLivesForOneCommand(t *testing.T) {
+	store, err := sqlstore.OpenServer(t.TempDir())
+	Ok(t, err)
+	defer store.Close()
+	checkouts := &checkoutRecorder{present: true}
+	runner := &ExecutionCoordinator{Store: store, WorkingDir: checkouts}
+	pull := models.PullRequest{Num: 1, BaseRepo: models.Repo{FullName: "org/repo"}}
+
+	ctx := &command.Context{Pull: pull, Log: logging.NewNoopLogger(t)}
+	release, err := runner.Acquire(ctx, command.Plan)
+	Ok(t, err)
+	Equals(t, 1, checkouts.deletes)
+	Assert(t, !checkouts.present, "command started with an earlier checkout")
+	checkouts.present = true
+	release()
+	Equals(t, 2, checkouts.deletes)
+	Assert(t, !checkouts.present, "checkout outlived its command")
+
+	// A checkout that cannot be removed is never reused, and the claim is given up.
+	checkouts.present, checkouts.deleteErr = true, errors.New("device busy")
+	_, err = runner.Acquire(&command.Context{Pull: pull, Log: logging.NewNoopLogger(t)}, command.Plan)
+	ErrContains(t, "removing previous checkout", err)
+	Ok(t, store.AcquireClaim(pull, "next", "plan"))
+}

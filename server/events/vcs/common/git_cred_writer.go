@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/logging"
 )
 
@@ -18,7 +19,7 @@ import (
 // used for authenticating with git over HTTPS
 // It will create the file in home/.git-credentials
 // If ghAccessToken is true we will look for a line starting with https://x-access-token and ending with gitHostname and replace it.
-func WriteGitCreds(gitUser string, gitToken string, gitHostname string, home string, logger logging.SimpleLogging, ghAccessToken bool) error {
+func WriteGitCreds(gitUser string, gitToken string, gitHostname string, home string, logger logging.SimpleLogging, ghAccessToken bool, excludedEnv ...string) error {
 	const credsFilename = ".git-credentials"
 	credsFile := filepath.Join(home, credsFilename)
 	credsFileContentsPattern := `https://%s:%s@%s` // nolint: gosec
@@ -68,12 +69,15 @@ func WriteGitCreds(gitUser string, gitToken string, gitHostname string, home str
 	}
 
 	credentialCmd := exec.Command("git", "config", "--global", "credential.helper", "store")
+	childEnv := execenv.Filter(excludedEnv)
+	childEnv.Set(credentialCmd)
 	if out, err := credentialCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("running %s: %s: %w", strings.Join(credentialCmd.Args, " "), string(out), err)
 	}
 	logger.Info("successfully ran %s", strings.Join(credentialCmd.Args, " "))
 
 	urlCmd := exec.Command("git", "config", "--global", fmt.Sprintf("url.https://%s@%s.insteadOf", gitUser, gitHostname), fmt.Sprintf("ssh://git@%s", gitHostname)) // nolint: gosec
+	childEnv.Set(urlCmd)
 	if out, err := urlCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("running %s: %s: %w", strings.Join(urlCmd.Args, " "), string(out), err)
 	}

@@ -28,6 +28,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/core/drift"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/locking"
 	"github.com/runatlantis/atlantis/server/events"
 	"github.com/runatlantis/atlantis/server/events/command"
@@ -45,6 +46,7 @@ var nonPRPullCounter atomic.Int64
 var apiErrorURLCredentialRE = regexp.MustCompile(`(?i)(https?://)([^\s/@]+:)?[^\s/@]+@`)
 
 type APIController struct {
+	ChildEnv                        execenv.Filter
 	Execution                       *events.ExecutionCoordinator
 	APISecret                       []byte
 	Locker                          locking.Locker `validate:"required"`
@@ -703,13 +705,13 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 		return sanitizeAPIError(ctx, err)
 	}
 
-	if err := resolveAPIHeadCommit(ctx, repoDir, checkoutMergeEnabled(a.WorkingDir)); err != nil {
+	if err := resolveAPIHeadCommit(ctx, repoDir, checkoutMergeEnabled(a.WorkingDir), a.ChildEnv...); err != nil {
 		return sanitizeAPIError(ctx, err)
 	}
 	if ctx.Pull.Num > 0 && (ctx.Pull.HeadCommit != headBeforeResolve || ctx.Pull.BaseBranch != baseBeforeResolve) {
 		a.populatePullRequestStatus(ctx)
 	}
-	return sanitizeAPIError(ctx, verifyNonPRBaseBranchReachability(ctx, repoDir))
+	return sanitizeAPIError(ctx, verifyNonPRBaseBranchReachability(ctx, repoDir, a.ChildEnv...))
 }
 
 func (a *APIController) seedAPIPrBaseBranch(ctx *command.Context) error {
@@ -738,7 +740,7 @@ func resolveNonPRHeadCommit(ctx *command.Context, repoDir string) error {
 	return resolveAPIHeadCommit(ctx, repoDir, false)
 }
 
-func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bool) error {
+func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bool, excludedEnv ...string) error {
 	if repoDir == "" {
 		return nil
 	}
@@ -750,12 +752,12 @@ func resolveAPIHeadCommit(ctx *command.Context, repoDir string, checkoutMerge bo
 	}
 
 	if ctx.Pull.Num > 0 && checkoutMerge {
-		if headCommit, err := checkedOutAPICommit(repoDir, "HEAD^2"); err == nil && headCommit != "" {
+		if headCommit, err := checkedOutAPICommit(repoDir, "HEAD^2", excludedEnv); err == nil && headCommit != "" {
 			ctx.Pull.HeadCommit = headCommit
 			return nil
 		}
 	}
-	headCommit, err := checkedOutAPICommit(repoDir, "HEAD")
+	headCommit, err := checkedOutAPICommit(repoDir, "HEAD", excludedEnv)
 	if err != nil {
 		return err
 	}
@@ -770,9 +772,10 @@ func checkoutMergeEnabled(workingDir events.WorkingDir) bool {
 	return ok && checkoutMerge.CheckoutMergeEnabled()
 }
 
-func checkedOutAPICommit(repoDir string, ref string) (string, error) {
+func checkedOutAPICommit(repoDir string, ref string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "rev-parse", ref) // nolint: gosec
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("resolving checked out API ref %q: %s: %w", ref, strings.TrimSpace(string(output)), err)
@@ -784,7 +787,7 @@ func checkedOutAPICommit(repoDir string, ref string) (string, error) {
 	return headCommit, nil
 }
 
-func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string) error {
+func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string, excludedEnv ...string) error {
 	if ctx.Pull.Num > 0 || repoDir == "" {
 		return nil
 	}
@@ -808,19 +811,19 @@ func verifyNonPRBaseBranchReachability(ctx *command.Context, repoDir string) err
 	}
 	remoteBaseRef := "refs/remotes/origin/" + baseRef
 	fetchRef := fmt.Sprintf("+refs/heads/%s:%s", baseRef, remoteBaseRef)
-	if output, err := fetchAPIBaseBranch(repoDir, fetchRef); err != nil {
+	if output, err := fetchAPIBaseBranch(repoDir, fetchRef, excludedEnv); err != nil {
 		return fmt.Errorf("verifying API base branch %q: %s: %w", baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
-	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef); err == nil {
+	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef, excludedEnv); err == nil {
 		return nil
 	} else if !isShallowGitRepo(repoDir) {
 		return fmt.Errorf("checked out API ref %q at commit %s is not reachable from base_branch %q: %s: %w", headRef, ctx.Pull.HeadCommit, baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
 
-	if _, err := unshallowAPIBaseBranch(repoDir, fetchRef); err != nil {
+	if _, err := unshallowAPIBaseBranch(repoDir, fetchRef, excludedEnv); err != nil {
 		ctx.Log.Debug("unable to unshallow API checkout while verifying base branch: %v", sanitizeAPIError(ctx, err))
 	}
-	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef); err != nil {
+	if output, err := checkedOutCommitReachableFromAPIBase(repoDir, ctx.Pull.HeadCommit, remoteBaseRef, excludedEnv); err != nil {
 		return fmt.Errorf("checked out API ref %q at commit %s is not reachable from base_branch %q: %s: %w", headRef, ctx.Pull.HeadCommit, baseBranch, sanitizeAPIErrorString(ctx, strings.TrimSpace(output)), err)
 	}
 	return nil
@@ -839,23 +842,26 @@ func isShallowGitRepo(repoDir string) bool {
 	return err == nil
 }
 
-func fetchAPIBaseBranch(repoDir string, fetchRef string) (string, error) {
+func fetchAPIBaseBranch(repoDir string, fetchRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "fetch", "origin", "--", fetchRef) //nolint:gosec // fetchRef is constructed from a validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
 
-func unshallowAPIBaseBranch(repoDir string, fetchRef string) (string, error) {
+func unshallowAPIBaseBranch(repoDir string, fetchRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "fetch", "--unshallow", "origin", "--", fetchRef) //nolint:gosec // fetchRef is constructed from a validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
 
-func checkedOutCommitReachableFromAPIBase(repoDir string, headCommit string, remoteBaseRef string) (string, error) {
+func checkedOutCommitReachableFromAPIBase(repoDir string, headCommit string, remoteBaseRef string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "merge-base", "--is-ancestor", headCommit, remoteBaseRef) //nolint:gosec // refs are resolved from the checked-out commit and validated base branch.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }
@@ -1107,7 +1113,7 @@ func (a *APIController) validateNonPRAPIRefUnchanged(ctx *command.Context) error
 		Log:  ctx.Log,
 		Pull: ctx.Pull,
 		API:  ctx.API,
-	}, repoDir))
+	}, repoDir, a.ChildEnv...))
 }
 
 func (a *APIController) publishDeferredApplyStatuses(projectCmds []command.ProjectContext, result *command.Result, status models.CommitStatus) {

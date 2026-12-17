@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/events/vcs/common"
 	"github.com/runatlantis/atlantis/server/logging"
 	"github.com/runatlantis/atlantis/server/scheduled"
@@ -19,6 +20,7 @@ type TokenRotator interface {
 }
 
 type tokenRotator struct {
+	childEnv          execenv.Filter
 	log               logging.SimpleLogging
 	githubCredentials Credentials
 	githubHostname    string
@@ -31,9 +33,10 @@ func NewTokenRotator(
 	githubCredentials Credentials,
 	githubHostname string,
 	gitUser string,
-	homeDirPath string) TokenRotator {
+	homeDirPath string, excludedEnv ...string) TokenRotator {
 
 	return &tokenRotator{
+		childEnv:          execenv.Filter(excludedEnv),
 		log:               log,
 		githubCredentials: githubCredentials,
 		githubHostname:    githubHostname,
@@ -71,7 +74,7 @@ func (r *tokenRotator) rotate() error {
 	r.log.Debug("Token successfully refreshed")
 
 	// https://developer.github.com/apps/building-github-apps/authenticating-with-github-apps/#http-based-git-access-by-an-installation
-	if err := common.WriteGitCreds(r.gitUser, token, r.githubHostname, r.homeDirPath, r.log, true); err != nil {
+	if err := common.WriteGitCreds(r.gitUser, token, r.githubHostname, r.homeDirPath, r.log, true, r.childEnv...); err != nil {
 		return fmt.Errorf("writing ~/.git-credentials file: %w", err)
 	}
 	return nil

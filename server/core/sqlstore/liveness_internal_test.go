@@ -96,7 +96,9 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		live := claimed(t, s, claimPull())
 		stale := claimPull()
 		stale.Num++
-		stale = claimed(t, s, stale)
+		stale.URL = "https://git.example/team/infra/pulls/18"
+		stale.Execution = &models.Execution{ID: uuid.NewString()}
+		Ok(t, s.AcquireClaim(stale, stale.ExecutionID(), "apply"))
 		liveJob, staleJob := claimJob(live, uuid.NewString()), claimJob(stale, uuid.NewString())
 		Ok(t, s.StartJob(liveJob))
 		Ok(t, s.StartJob(staleJob))
@@ -105,7 +107,12 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 
 		expired, err := s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
+		Equals(t, stale.BaseRepo.FullName, expired[0].Repo)
+		Equals(t, stale.Num, expired[0].PullNumber)
+		Equals(t, stale.URL, expired[0].PullURL)
+		Equals(t, "apply", expired[0].Command)
+		Equals(t, "crashed-instance", expired[0].ServerInstanceID)
 
 		// The live claim keeps its state and its job keeps writing.
 		Ok(t, s.CheckClaim(live))
@@ -119,6 +126,7 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		got := storedClaim(t, s, stale.ExecutionID())
 		Equals(t, "uncertain", got.State)
 		Equals(t, "crashed-instance", got.ServerInstanceID)
+		Assert(t, expired[0].HeartbeatAt.Equal(got.HeartbeatAt), "logged heartbeat differs from the expired claim")
 		Assert(t, errors.Is(s.CheckClaim(stale), db.ErrExecutionClaimLost), "expired claim still authorizes writes")
 		stream, err = s.Log(staleJob.ID)
 		Ok(t, err)
@@ -137,7 +145,7 @@ func TestExpirySweepMarksStaleClaimsUncertainAndNeverTransfers(t *testing.T) {
 		Equals(t, "uncertain", storedClaim(t, s, stale.ExecutionID()).State)
 		expired, err = s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 0, expired)
+		Equals(t, 0, len(expired))
 	})
 }
 
@@ -171,8 +179,8 @@ func TestLiveClaimIsNeverSwept(t *testing.T) {
 		}
 		go loop(func() error { _, err := s.RefreshClaimHeartbeats(); return err }, 20*time.Millisecond)
 		go loop(func() error {
-			n, err := s.ExpireClaims()
-			if err == nil && n != 0 {
+			expired, err := s.ExpireClaims()
+			if err == nil && len(expired) != 0 {
 				err = errors.New("sweep expired a live claim")
 			}
 			return err
@@ -234,7 +242,7 @@ func TestAPIRecoveryOfSweptClaim(t *testing.T) {
 		staleClaim(t, s, "original", "crashed-instance")
 		expired, err := s.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
 
 		recovered, err := s.AcquireAPIJobUnlock(source.ID, "recovery", "api-token", true)
 		Ok(t, err)
@@ -243,6 +251,9 @@ func TestAPIRecoveryOfSweptClaim(t *testing.T) {
 	})
 }
 
+// With SQLite the data directory lock proves the earlier server exited, so
+// startup marks its claims uncertain. With PostgreSQL another server may still
+// hold them, so they stay active until the sweep finds their heartbeat expired.
 func TestStartupMarksEarlierInstancesUncertain(t *testing.T) {
 	ForEachDatabase(t, func(t *testing.T, d TestDatabase) {
 		first, err := d.Open()
@@ -258,8 +269,13 @@ func TestStartupMarksEarlierInstancesUncertain(t *testing.T) {
 		mine = claimed(t, second, mine)
 		Ok(t, second.MarkPreviousExecutionsUncertain())
 		earlier := storedClaim(t, second, p.ExecutionID())
-		Equals(t, "uncertain", earlier.State)
 		Equals(t, first.InstanceID(), earlier.ServerInstanceID)
+		if d.Name == "postgres" {
+			Equals(t, "active", earlier.State)
+			expireOtherInstances(t, second)
+			earlier = storedClaim(t, second, p.ExecutionID())
+		}
+		Equals(t, "uncertain", earlier.State)
 		Ok(t, second.CheckClaim(mine))
 	})
 }
@@ -303,8 +319,19 @@ func TestEndedWorkStopsRefreshingWhenClaimWritesFail(t *testing.T) {
 		Equals(t, int64(1), refreshed)
 		expired, err := store.ExpireClaims()
 		Ok(t, err)
-		Equals(t, 1, expired)
+		Equals(t, 1, len(expired))
 		Equals(t, "uncertain", storedClaim(t, store, first.Pull.ExecutionID()).State)
 		Ok(t, store.CheckClaim(second.Pull))
 	})
+}
+
+// expireOtherInstances moves the heartbeat of every active claim held by
+// another instance past the expiry and runs the sweep, which is the state a
+// PostgreSQL server reaches once the expiry has passed after a restart.
+func expireOtherInstances(t *testing.T, s *Store) {
+	t.Helper()
+	old := databaseTime(time.Now().Add(-s.claimExpiry - time.Minute))
+	Ok(t, s.db.Model(&executionClaim{}).Where("state = ? AND server_instance_id <> ?", "active", s.instance).Update("heartbeat_at", old).Error)
+	_, err := s.ExpireClaims()
+	Ok(t, err)
 }

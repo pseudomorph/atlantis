@@ -15,13 +15,15 @@ import (
 	"sync"
 
 	"github.com/moby/patternmatcher"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
 	"github.com/runatlantis/atlantis/server/utils"
 )
 
-const workingDirPrefix = "repos"
+// WorkingDirPrefix is the data-dir subdirectory that holds checkouts.
+const WorkingDirPrefix = "repos"
 
 const prSourceRemote = "source"
 
@@ -86,6 +88,7 @@ type WorkingDir interface {
 
 // FileWorkspace implements WorkingDir with the file system.
 type FileWorkspace struct {
+	ChildEnv       execenv.Filter
 	InstanceScoped bool
 	DataDir        string
 	// LocalSharePlanDir is the root directory for local Terraform plan files.
@@ -306,6 +309,7 @@ func (w *FileWorkspace) recheckDiverged(logger logging.SimpleLogging, p models.P
 	for _, args := range cmds {
 		cmd := exec.Command(args[0], args[1:]...) // nolint: gosec
 		cmd.Dir = cloneDir
+		w.ChildEnv.Set(cmd)
 
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -395,6 +399,7 @@ func (w *FileWorkspace) hasDiverged(logger logging.SimpleLogging, cloneDir strin
 	logger.Debug("HasDiverged: running git fetch in %s", cloneDir)
 	cmd := exec.Command("git", "fetch")
 	cmd.Dir = cloneDir
+	w.ChildEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		logger.Warn("HasDiverged: fetching repo has failed: %s", string(output))
@@ -405,6 +410,7 @@ func (w *FileWorkspace) hasDiverged(logger logging.SimpleLogging, cloneDir strin
 	logger.Debug("HasDiverged: running git status --untracked-files=no")
 	statusUnoCmd := exec.Command("git", "status", "--untracked-files=no")
 	statusUnoCmd.Dir = cloneDir
+	w.ChildEnv.Set(statusUnoCmd)
 	outputStatusUno, err := statusUnoCmd.CombinedOutput()
 	if err != nil {
 		logger.Warn("getting repo status has failed: %s", string(outputStatusUno))
@@ -512,6 +518,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 	logger.Debug("GetDivergedFiles: running git fetch")
 	fetchCmd := exec.Command("git", "fetch")
 	fetchCmd.Dir = cloneDir
+	w.ChildEnv.Set(fetchCmd)
 	outputFetch, err := fetchCmd.CombinedOutput()
 	if err != nil {
 		return nil, divergedFilesCommandError("fetching repo", err, outputFetch)
@@ -523,6 +530,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 	logger.Debug("GetDivergedFiles: getting changed files in %s", revisionRange)
 	changedFilesCmd := exec.Command("git", "log", revisionRange, "--name-only", "--format=") //nolint:gosec // remoteRef is from pullRequest.BaseBranch, a controlled VCS branch name
 	changedFilesCmd.Dir = cloneDir
+	w.ChildEnv.Set(changedFilesCmd)
 	outputChangedFiles, err := changedFilesCmd.CombinedOutput()
 	if err != nil {
 		return nil, divergedFilesCommandError("getting changed files", err, outputChangedFiles)
@@ -542,6 +550,7 @@ func (w *FileWorkspace) getDivergedFilesFromRef(logger logging.SimpleLogging, cl
 func (w *FileWorkspace) pullHeadRef(logger logging.SimpleLogging, cloneDir string) string {
 	headParentCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^2")
 	headParentCmd.Dir = cloneDir
+	w.ChildEnv.Set(headParentCmd)
 	output, err := headParentCmd.CombinedOutput()
 	if err == nil {
 		logger.Debug("GetDivergedFiles: using pull request head ref %q", strings.TrimSpace(string(output)))
@@ -648,6 +657,7 @@ func (w *FileWorkspace) isBranchAtTargetRef(logger logging.SimpleLogging, c wrap
 	}
 	revParseCmd := exec.Command("git", "rev-parse", pullHead) // #nosec
 	revParseCmd.Dir = c.dir
+	w.ChildEnv.Set(revParseCmd)
 	outputRevParseCmd, err := revParseCmd.CombinedOutput()
 	if err != nil {
 		return false, err
@@ -840,6 +850,7 @@ func (w *FileWorkspace) wrappedGit(logger logging.SimpleLogging, c wrappedGitCon
 		"GIT_AUTHOR_NAME=atlantis",
 		"GIT_COMMITTER_NAME=atlantis",
 	}...)
+	w.ChildEnv.Set(cmd)
 	cmdStr := w.sanitizeGitCredentials(strings.Join(cmd.Args, " "), c.pr.BaseRepo, c.head)
 	output, err := cmd.CombinedOutput()
 	sanitizedOutput := w.sanitizeGitCredentials(string(output), c.pr.BaseRepo, c.head)
@@ -927,7 +938,7 @@ func (w *FileWorkspace) Delete(logger logging.SimpleLogging, r models.Repo, p mo
 		return err
 	}
 	logger.Info("Deleting repo pull directory: %s", repoPullDir)
-	cloneErr := removeAllSubPath(filepath.Join(w.DataDir, workingDirPrefix), repoPullDir)
+	cloneErr := removeAllSubPath(filepath.Join(w.DataDir, WorkingDirPrefix), repoPullDir)
 
 	planPullDir, err := w.planPullDir(r, p)
 	if err != nil {
@@ -937,7 +948,7 @@ func (w *FileWorkspace) Delete(logger logging.SimpleLogging, r models.Repo, p mo
 		return cloneErr
 	}
 	logger.Info("Deleting plan pull directory: %s", planPullDir)
-	planErr := removeAllSubPath(filepath.Join(w.localSharePlanDir(), workingDirPrefix), planPullDir)
+	planErr := removeAllSubPath(filepath.Join(w.localSharePlanDir(), WorkingDirPrefix), planPullDir)
 	if cloneErr != nil {
 		return cloneErr
 	}
@@ -1001,12 +1012,12 @@ func removeAllSubPath(baseDir, targetDir string) error {
 }
 
 func (w *FileWorkspace) repoPullDir(r models.Repo, p models.PullRequest) (string, error) {
-	root := filepath.Join(w.DataDir, workingDirPrefix)
+	root := filepath.Join(w.DataDir, WorkingDirPrefix)
 	if w.InstanceScoped {
 		root = filepath.Join(root, r.StorageIdentity().Directory())
 	}
 	dir := filepath.Join(root, r.FullName, strconv.Itoa(p.Num))
-	if err := utils.EnsureSubPath(filepath.Join(w.DataDir, workingDirPrefix), dir); err != nil {
+	if err := utils.EnsureSubPath(filepath.Join(w.DataDir, WorkingDirPrefix), dir); err != nil {
 		return "", fmt.Errorf("repo path traversal detected: %w", err)
 	}
 	return dir, nil
@@ -1024,7 +1035,7 @@ func (w *FileWorkspace) planPullDir(r models.Repo, p models.PullRequest) (string
 		return w.repoPullDir(r, p)
 	}
 	dir := runtime.GetPlanPullDir(w.localSharePlanDir(), r, p)
-	if err := utils.EnsureSubPath(filepath.Join(w.localSharePlanDir(), workingDirPrefix), dir); err != nil {
+	if err := utils.EnsureSubPath(filepath.Join(w.localSharePlanDir(), WorkingDirPrefix), dir); err != nil {
 		return "", fmt.Errorf("plan path traversal detected: %w", err)
 	}
 	return dir, nil
@@ -1131,7 +1142,7 @@ func (w *FileWorkspace) validateCloneDir(r models.Repo, p models.PullRequest, wo
 		return "", err
 	}
 	cloneDir = filepath.Clean(cloneDir)
-	expectedPrefix := filepath.Clean(filepath.Join(w.DataDir, workingDirPrefix)) + string(filepath.Separator)
+	expectedPrefix := filepath.Clean(filepath.Join(w.DataDir, WorkingDirPrefix)) + string(filepath.Separator)
 	if !strings.HasPrefix(cloneDir, expectedPrefix) {
 		return "", fmt.Errorf("clone dir %q escapes managed data directory %q", cloneDir, expectedPrefix)
 	}
@@ -1156,7 +1167,7 @@ func (w *FileWorkspace) DeletePlans(repo models.Repo, pullNum int) error {
 	if err != nil {
 		return err
 	}
-	if err := utils.EnsureSubPathResolved(filepath.Join(w.localSharePlanDir(), workingDirPrefix), dir); err != nil {
+	if err := utils.EnsureSubPathResolved(filepath.Join(w.localSharePlanDir(), WorkingDirPrefix), dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -1188,6 +1199,7 @@ func (w *FileWorkspace) GetGitUntrackedFiles(logger logging.SimpleLogging, r mod
 	logger.Debug("Checking for Git untracked files in directory: '%s'", workingDir)
 	cmd := exec.Command("git", "ls-files", "--others", "--exclude-standard")
 	cmd.Dir = workingDir
+	w.ChildEnv.Set(cmd)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

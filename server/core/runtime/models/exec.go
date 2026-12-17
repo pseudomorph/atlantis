@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+
+	"github.com/runatlantis/atlantis/server/core/execenv"
 )
 
 //go:generate go tool pegomock generate --package mocks -o mocks/mock_exec.go Exec
@@ -17,7 +19,9 @@ type Exec interface {
 	CombinedOutput(args []string, envs map[string]string, workdir string) (string, error)
 }
 
-type LocalExec struct{}
+type LocalExec struct {
+	ChildEnv execenv.Filter
+}
 
 func (e LocalExec) LookPath(file string) (string, error) {
 	return exec.LookPath(file)
@@ -48,7 +52,7 @@ func (e LocalExec) CombinedOutput(args []string, envs map[string]string, workdir
 	// validated separately, but passing an argument vector means a
 	// metacharacter that slips through a validator is never interpreted.
 	cmd := exec.Command(args[0], args[1:]...) // #nosec G204 -- args[0] is a resolved executable path, and the arguments are passed as a vector rather than as shell source
-	cmd.Env = envVars
+	cmd.Env = e.ChildEnv.Apply(envVars)
 	cmd.Dir = workdir
 
 	output, err := cmd.CombinedOutput()
