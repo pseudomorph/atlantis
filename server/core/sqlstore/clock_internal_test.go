@@ -4,18 +4,17 @@
 package sqlstore
 
 import (
-	"strings"
-	"testing"
-	"time"
-
 	"github.com/runatlantis/atlantis/server/events/models"
 	. "github.com/runatlantis/atlantis/testing"
 	"gorm.io/gorm"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestDatabaseClock(t *testing.T) {
-	t.Run("sqlite", func(t *testing.T) {
-		s := conformanceStore(t)
+	ForEachDatabase(t, func(t *testing.T, d TestDatabase) {
+		s := d.Store(t)
 		Ok(t, s.db.Transaction(func(tx *gorm.DB) error {
 			before := time.Now()
 			first, err := databaseNow(tx)
@@ -39,45 +38,47 @@ func TestDatabaseClock(t *testing.T) {
 }
 
 func TestGeneratedStorageTimestamps(t *testing.T) {
-	t.Run("sqlite", func(t *testing.T) {
-		s := conformanceStore(t)
-		// Missing timestamps must not fall through to GORM's application clock.
-		s.db.NowFunc = func() time.Time { return time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC) }
-		before, err := databaseNow(s.db)
-		Ok(t, err)
-		p := claimPull()
-		Ok(t, s.AcquireClaim(p, "owner", "plan"))
-		p.Execution = &models.Execution{ID: "owner"}
-		j := claimJob(p, "generated-times")
-		j.StartedAt = time.Time{}
-		Ok(t, s.StartJob(j))
-		// Direct callers can omit lock time; the shared locking client supplies an event time.
-		acquired, projectLock, err := s.TryLock(models.ProjectLock{Pull: p, Project: j.Project, Workspace: j.Workspace})
-		Ok(t, err)
-		Assert(t, acquired, "project lock unavailable")
-		Ok(t, s.StartPlan(j.ID))
-		snapshot := validSnapshot(j.ID)
-		Ok(t, s.BeginSnapshot(snapshot))
-		blobs := BlobStore{Store: s}
-		meta, err := blobs.PutSnapshot(j.ID, strings.NewReader("output"))
-		Ok(t, err)
-		snapshot.Size, snapshot.SHA256 = meta.Size, meta.SHA256
-		Ok(t, s.CommitSnapshot(snapshot))
-		Ok(t, s.FinishJob(j.ID, j.Pull.ExecutionID(), "succeeded", ""))
-		job, err := s.Job(j.ID)
-		Ok(t, err)
-		Assert(t, job.FinishedAt != nil, "job did not finish")
-		published, err := s.Snapshot(j.ID)
-		Ok(t, err)
-		Assert(t, published != nil, "snapshot is missing")
-		after, err := databaseNow(s.db)
-		Ok(t, err)
-		for name, instant := range map[string]time.Time{
-			"job start": job.StartedAt, "job finish": *job.FinishedAt, "snapshot": published.CreatedAt, "lock": projectLock.Time,
-		} {
-			Assert(t, !instant.Before(before) && !instant.After(after), "%s timestamp did not come from the database clock", name)
-			Equals(t, 0, instant.Nanosecond()%1000)
-		}
+	ForEachDatabase(t, func(t *testing.T, d TestDatabase) {
+		t.Run("sqlite", func(t *testing.T) {
+			s := d.Fresh(t).Store(t)
+			// Missing timestamps must not fall through to GORM's application clock.
+			s.db.NowFunc = func() time.Time { return time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC) }
+			before, err := databaseNow(s.db)
+			Ok(t, err)
+			p := claimPull()
+			Ok(t, s.AcquireClaim(p, "owner", "plan"))
+			p.Execution = &models.Execution{ID: "owner"}
+			j := claimJob(p, "generated-times")
+			j.StartedAt = time.Time{}
+			Ok(t, s.StartJob(j))
+			// Direct callers can omit lock time; the shared locking client supplies an event time.
+			acquired, projectLock, err := s.TryLock(models.ProjectLock{Pull: p, Project: j.Project, Workspace: j.Workspace})
+			Ok(t, err)
+			Assert(t, acquired, "project lock unavailable")
+			Ok(t, s.StartPlan(j.ID))
+			snapshot := validSnapshot(j.ID)
+			Ok(t, s.BeginSnapshot(snapshot))
+			blobs := BlobStore{Store: s}
+			meta, err := blobs.PutSnapshot(j.ID, strings.NewReader("output"))
+			Ok(t, err)
+			snapshot.Size, snapshot.SHA256 = meta.Size, meta.SHA256
+			Ok(t, s.CommitSnapshot(snapshot))
+			Ok(t, s.FinishJob(j.ID, j.Pull.ExecutionID(), "succeeded", ""))
+			job, err := s.Job(j.ID)
+			Ok(t, err)
+			Assert(t, job.FinishedAt != nil, "job did not finish")
+			published, err := s.Snapshot(j.ID)
+			Ok(t, err)
+			Assert(t, published != nil, "snapshot is missing")
+			after, err := databaseNow(s.db)
+			Ok(t, err)
+			for name, instant := range map[string]time.Time{
+				"job start": job.StartedAt, "job finish": *job.FinishedAt, "snapshot": published.CreatedAt, "lock": projectLock.Time,
+			} {
+				Assert(t, !instant.Before(before) && !instant.After(after), "%s timestamp did not come from the database clock", name)
+				Equals(t, 0, instant.Nanosecond()%1000)
+			}
+		})
 	})
 }
 
