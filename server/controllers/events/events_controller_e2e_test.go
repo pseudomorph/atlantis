@@ -1411,7 +1411,7 @@ func setupE2E(t *testing.T, repoDir string, opt setupOption) (events_controllers
 	var durablePlans *artifacts.PlanService
 	if opt.durable != nil {
 		database = opt.durable.Store
-		durablePlans = &artifacts.PlanService{Records: opt.durable.Store}
+		durablePlans = &artifacts.PlanService{Records: opt.durable.Store, Store: opt.durable.Archives}
 	} else {
 		b, err := boltdb.New(dataDir)
 		Ok(t, err)

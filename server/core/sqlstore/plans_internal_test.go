@@ -145,7 +145,8 @@ func TestPlanArchiveContentIsNullableButRequiredOnSave(t *testing.T) {
 		j := claimJob(p, "plan")
 		previous := saveTestPlan(t, s, p, j.Project, j.Workspace, artifacts.PlanArtifact{Content: []byte("plan")})
 		Ok(t, s.StartJob(j))
-		ErrContains(t, "missing plan archive content", s.SavePlanArtifact(p, j.Project, j.Workspace, artifacts.PlanArtifact{PlanJobID: j.ID}))
+		ErrContains(t, "archive content or a storage key", s.SavePlanArtifact(p, j.Project, j.Workspace, artifacts.PlanArtifact{PlanJobID: j.ID}))
+		ErrContains(t, "archive content or a storage key", s.SavePlanArtifact(p, j.Project, j.Workspace, artifacts.PlanArtifact{PlanJobID: j.ID, Content: []byte("plan"), StorageKey: "plans/plan.zip"}))
 		got, err := s.PlanArtifact(p, j.Project, j.Workspace)
 		Ok(t, err)
 		Equals(t, "plan", string(got.Content))
@@ -154,6 +155,33 @@ func TestPlanArchiveContentIsNullableButRequiredOnSave(t *testing.T) {
 		got, err = s.PlanArtifact(p, j.Project, j.Workspace)
 		Ok(t, err)
 		Assert(t, got != nil && got.Content == nil, "expected a saved plan with NULL content")
+	})
+}
+
+// A plan kept in the artifact store records its key and no content. Deleting
+// the row is what makes the stored archive unused.
+func TestPlanArtifactRecordsStorageKey(t *testing.T) {
+	ForEachDatabase(t, func(t *testing.T, d TestDatabase) {
+		s := d.Store(t)
+		p := claimed(t, s, claimPull())
+		j := claimJob(p, uuid.NewString())
+		j.Revision = p.HeadCommit
+		Ok(t, s.StartJob(j))
+		key := "plans/" + j.ID + ".zip"
+		Ok(t, s.SavePlanArtifact(p, j.Project, j.Workspace, artifacts.PlanArtifact{PlanJobID: j.ID, ArchiveHash: "hash", StorageKey: key}))
+		Ok(t, s.FinishJob(j.ID, p.ExecutionID(), "succeeded", ""))
+		got, err := s.PlanArtifact(p, j.Project, j.Workspace)
+		Ok(t, err)
+		Assert(t, got != nil && got.Content == nil && got.StorageKey == key, "unexpected saved plan: %+v", got)
+		keys, err := s.PlanStorageKeys()
+		Ok(t, err)
+		Equals(t, []string{key}, keys)
+
+		p.BaseRepo.Execution = p.Execution
+		Ok(t, s.DeletePlanArtifact(p.BaseRepo, p.Num, j.Project, j.Workspace))
+		keys, err = s.PlanStorageKeys()
+		Ok(t, err)
+		Equals(t, 0, len(keys))
 	})
 }
 

@@ -15,7 +15,8 @@ import (
 	"github.com/runatlantis/atlantis/server/events/models"
 )
 
-// PlanArtifact is one project's completed plan. Content holds the ZIP archive.
+// PlanArtifact is one project's completed plan. The ZIP archive is in Content
+// when the database holds it, or in the store under StorageKey.
 // PlanHash is empty when the workflow wrote no plan file to the archive.
 type PlanArtifact struct {
 	Directory, ProjectName, Workspace string
@@ -24,6 +25,7 @@ type PlanArtifact struct {
 	PlanHash                          string
 	PlanJobID, ArchiveHash            string
 	Content                           []byte
+	StorageKey                        string
 }
 
 // PlanRecords stores saved plans.
@@ -40,6 +42,9 @@ type PlanRecords interface {
 // the plan stage and restores it before apply.
 type PlanService struct {
 	Records PlanRecords
+	// Store holds new archives outside the database. Nil keeps them in the
+	// database.
+	Store Store
 }
 
 // Save captures only the producing job's artifact directory.
@@ -49,11 +54,44 @@ func (s *PlanService) Save(ctx command.ProjectContext, planPath, hash string) er
 	if err != nil {
 		return err
 	}
-	return s.Records.SavePlanArtifact(ctx.Pull, ctxProject(ctx), ctx.Workspace, PlanArtifact{
+	artifact := PlanArtifact{
 		Revision: ctx.Pull.HeadCommit, BaseBranch: ctx.Pull.BaseBranch, BaseCommit: ctx.PlanBaseCommit,
 		BuiltInPlan: ctx.BuiltInPlan, PlanJobID: ctx.JobID,
 		PlanHash: hash, Content: content, ArchiveHash: sha256Hex(content),
-	})
+	}
+	if s.Store == nil {
+		return s.Records.SavePlanArtifact(ctx.Pull, ctxProject(ctx), ctx.Workspace, artifact)
+	}
+	// The object goes first, so a row never names a missing archive.
+	artifact.StorageKey, artifact.Content = planKey(ctx.JobID), nil
+	if err := s.Store.Put(artifact.StorageKey, content); err != nil {
+		return err
+	}
+	if err := s.Records.SavePlanArtifact(ctx.Pull, ctxProject(ctx), ctx.Workspace, artifact); err != nil {
+		// CleanupJob removes the object if this delete fails.
+		if deleteErr := s.Store.Delete(artifact.StorageKey); deleteErr != nil {
+			ctx.Log.Warn("deleting plan archive after a failed save: %s", deleteErr)
+		}
+		return err
+	}
+	return nil
+}
+
+// Load returns the project's saved plan with its archive, or nil when there
+// is none. RestorePlan checks the archive against the recorded hash.
+func (s *PlanService) Load(ctx command.ProjectContext) (*PlanArtifact, error) {
+	artifact, err := s.Records.PlanArtifact(ctx.Pull, ctxProject(ctx), ctx.Workspace)
+	if err != nil || artifact == nil || artifact.StorageKey == "" {
+		return artifact, err
+	}
+	if s.Store == nil {
+		return nil, errors.New("the saved plan is in an artifact store that is no longer configured; run `atlantis plan` again")
+	}
+	artifact.Content, err = s.Store.Get(artifact.StorageKey)
+	if err != nil {
+		return nil, err
+	}
+	return artifact, nil
 }
 
 // RestorePlan replaces the local artifact directory with the saved plan. A nil

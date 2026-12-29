@@ -24,7 +24,21 @@ func TestStorageConfig(t *testing.T) {
 	logs, err = valid.LogRetention()
 	Ok(t, err)
 	Equals(t, 48*time.Hour, logs)
+	for _, artifacts := range []server.StorageArtifactsConfig{
+		{Type: "database"},
+		{Type: "directory", Directory: "/var/lib/atlantis-plans"},
+		{Type: "s3", S3: server.StorageS3Config{Bucket: "atlantis", Region: "us-east-1", Prefix: "prod"}},
+	} {
+		Ok(t, server.StorageConfig{Database: valid.Database, Artifacts: artifacts}.Validate())
+	}
 	for _, bad := range []server.StorageConfig{
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "filesystem"}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Directory: "/var/lib/atlantis-plans"}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "directory"}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "directory", Directory: "plans"}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "directory", Directory: "/plans", S3: server.StorageS3Config{Bucket: "atlantis"}}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "s3", S3: server.StorageS3Config{Bucket: "atlantis"}}},
+		{Database: valid.Database, Artifacts: server.StorageArtifactsConfig{Type: "s3", Directory: "/plans", S3: server.StorageS3Config{Bucket: "atlantis", Region: "us-east-1"}}},
 		{}, {Database: server.StorageDatabaseConfig{Type: "redis"}},
 		{Database: server.StorageDatabaseConfig{Type: "postgres"}},
 		{Database: server.StorageDatabaseConfig{Type: "postgres", ConnectionStringEnv: "DSN", ConnectionStringFile: "/run/secrets/dsn"}},
