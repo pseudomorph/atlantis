@@ -116,14 +116,24 @@ func (s *ExecutionCoordinator) acquire(ctx *command.Context, mode admission, com
 	return handle.Close, releaseErr, nil
 }
 
-// attachRelease returns where the release records its error.
+// attachRelease returns where the release records its error. The claim keeps
+// its heartbeat until the release finishes, including deferred close cleanup.
 func (s *ExecutionCoordinator) attachRelease(pull models.PullRequest, logger logging.SimpleLogging, finishDrain func()) *error {
 	var releaseErr error
+	stopHeartbeat := trackClaim(s.Store, pull.ExecutionID())
 	pull.Execution.Release = func() {
 		defer finishDrain()
+		defer stopHeartbeat()
 		releaseErr = s.release(pull, logger)
 	}
 	return &releaseErr
+}
+
+func trackClaim(store db.ExecutionStore, executionID string) func() {
+	if tracker, ok := store.(interface{ TrackClaim(string) func() }); ok {
+		return tracker.TrackClaim(executionID)
+	}
+	return func() {}
 }
 
 func (s *ExecutionCoordinator) release(pull models.PullRequest, logger logging.SimpleLogging) error {

@@ -874,21 +874,23 @@ type Job struct {
 	Kind        JobKind
 	ID          string
 	ExecutionID string `json:"-"`
-	Pull        PullRequest
-	Project     Project
-	Workspace   string
-	Command     string
-	SubCommand  string
-	Arguments   []string
-	Steps       string
-	Issuer      User
-	Trigger     string
-	Revision    string
-	State       string
-	Error       string
-	Private     bool
-	StartedAt   time.Time
-	FinishedAt  *time.Time
+	// ServerInstance is the server process that ran the job.
+	ServerInstance string `json:"-"`
+	Pull           PullRequest
+	Project        Project
+	Workspace      string
+	Command        string
+	SubCommand     string
+	Arguments      []string
+	Steps          string
+	Issuer         User
+	Trigger        string
+	Revision       string
+	State          string
+	Error          string
+	Private        bool
+	StartedAt      time.Time
+	FinishedAt     *time.Time
 }
 
 // JobSummary is the information needed to link to a job from the home page.

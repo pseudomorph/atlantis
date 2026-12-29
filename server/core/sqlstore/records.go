@@ -43,6 +43,7 @@ type job struct {
 	Kind                 models.JobKind
 	ID                   string `gorm:"primaryKey"`
 	ExecutionID          string
+	ServerInstanceID     string
 	RepositoryID, PullID string
 	ProjectID            *string
 	PlanJobID            *string
