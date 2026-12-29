@@ -30,6 +30,7 @@ import (
 	"github.com/go-playground/validator/v10"
 	"github.com/hashicorp/go-version"
 	"github.com/mitchellh/go-homedir"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	tally "github.com/uber-go/tally/v4"
 	prometheus "github.com/uber-go/tally/v4/prometheus"
 	"github.com/urfave/negroni/v3"
@@ -190,7 +191,11 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		return nil, err
 	}
 	ignoredDurableData := false
+	var childEnv execenv.Filter
 	if userConfig.Storage != nil {
+		if name := userConfig.Storage.Database.ConnectionStringEnv; name != "" {
+			childEnv = execenv.Filter{name}
+		}
 		userConfig.SharePlanDir = ""
 	} else if _, err := os.Stat(filepath.Join(userConfig.DataDir, "atlantis.sqlite")); err == nil {
 		ignoredDurableData = true
@@ -376,12 +381,12 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	if userConfig.WriteGitCreds {
 		if userConfig.GithubUser != "" {
-			if err := common.WriteGitCreds(userConfig.GithubUser, userConfig.GithubToken, userConfig.GithubHostname, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GithubUser, userConfig.GithubToken, userConfig.GithubHostname, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.GitlabUser != "" {
-			if err := common.WriteGitCreds(userConfig.GitlabUser, userConfig.GitlabToken, userConfig.GitlabHostname, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GitlabUser, userConfig.GitlabToken, userConfig.GitlabHostname, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
@@ -392,17 +397,17 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 			if bitbucketBaseURL == "https://api.bitbucket.org" {
 				bitbucketBaseURL = "bitbucket.org"
 			}
-			if err := common.WriteGitCreds(userConfig.BitbucketUser, userConfig.BitbucketToken, bitbucketBaseURL, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.BitbucketUser, userConfig.BitbucketToken, bitbucketBaseURL, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.AzureDevopsUser != "" {
-			if err := common.WriteGitCreds(userConfig.AzureDevopsUser, userConfig.AzureDevopsToken, "dev.azure.com", home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.AzureDevopsUser, userConfig.AzureDevopsToken, "dev.azure.com", home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
 		if userConfig.GiteaUser != "" {
-			if err := common.WriteGitCreds(userConfig.GiteaUser, userConfig.GiteaToken, userConfig.GiteaBaseURL, home, logger, false); err != nil {
+			if err := common.WriteGitCreds(userConfig.GiteaUser, userConfig.GiteaToken, userConfig.GiteaBaseURL, home, logger, false, childEnv...); err != nil {
 				return nil, err
 			}
 		}
@@ -504,7 +509,8 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		userConfig.TFDownloadURL,
 		userConfig.TFDownload,
 		userConfig.UseTFPluginCache,
-		projectCmdOutputHandler)
+		projectCmdOutputHandler,
+		childEnv...)
 	// The flag.Lookup call is to detect if we're running in a unit test. If we
 	// are, then we don't error out because we don't have/want terraform
 	// installed on our CI system where the unit tests run.
@@ -554,6 +560,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		default:
 			logger.Info("Utilizing Redis DB in single-node mode, host: %s, port: %d", userConfig.RedisHost, userConfig.RedisPort)
 		}
+		logger.Warn(redisDeprecationWarning)
 		database, err = redis.NewWithConfig(redis.Config{
 			Hostname:           userConfig.RedisHost,
 			Port:               userConfig.RedisPort,
@@ -600,7 +607,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		jobLogs = &logs.Service{Records: durableStore}
 		jobService = &jobs.Service{Store: durableStore, Logs: jobLogs}
 		durableOutput.Service = jobService
-		claimHeartbeat = func() { heartbeatClaims(durableStore, logger) }
+		claimHeartbeat = heartbeatClaims(durableStore, userConfig.Storage.Database.Type == "postgres", time.Now, logger)
 		commitStatusUpdater.ClaimCheck = durableStore.CheckClaim
 	}
 	noOpLocker := locking.NewNoOpLocker()
@@ -616,6 +623,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	workingDirLocker := events.NewDefaultWorkingDirLocker()
 
 	fileWorkspace := &events.FileWorkspace{
+		ChildEnv:          childEnv,
 		InstanceScoped:    durableStore != nil,
 		DataDir:           userConfig.DataDir,
 		LocalSharePlanDir: userConfig.SharePlanDir,
@@ -652,7 +660,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 			GithubHostname: userConfig.GithubHostname,
 		}
 
-		githubAppTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, "x-access-token", home)
+		githubAppTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, "x-access-token", home, childEnv...)
 		tokenJd, err := githubAppTokenRotator.GenerateJob()
 		if err != nil {
 			return nil, fmt.Errorf("could not write credentials: %w", err)
@@ -661,7 +669,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	if userConfig.GithubUser != "" && userConfig.GithubTokenFile != "" && userConfig.WriteGitCreds {
-		githubTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, userConfig.GithubUser, home)
+		githubTokenRotator := github.NewTokenRotator(logger, githubCredentials, userConfig.GithubHostname, userConfig.GithubUser, home, childEnv...)
 		tokenJd, err := githubTokenRotator.GenerateJob()
 		if err != nil {
 			return nil, fmt.Errorf("could not write credentials: %w", err)
@@ -742,11 +750,13 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	pendingPlanFinder := &events.DefaultPendingPlanFinder{
+		ChildEnv:          childEnv,
 		Log:               logger,
 		DataDir:           userConfig.DataDir,
 		LocalSharePlanDir: userConfig.SharePlanDir,
 	}
 	runStepRunner := &runtime.RunStepRunner{
+		ChildEnv:                childEnv,
 		TerraformExecutor:       terraformClient,
 		DefaultTFDistribution:   defaultTfDistribution,
 		DefaultTFVersion:        defaultTfVersion,
@@ -756,6 +766,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	drainer := &events.Drainer{}
 	if execution != nil {
 		execution.Drainer = drainer
+		execution.WorkingDir = workingDir
 	}
 	statusController := &controllers.StatusController{
 		Logger:          logger,
@@ -769,6 +780,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDir:       workingDir,
 		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{
 			Jobs:          jobService,
+			ChildEnv:      childEnv,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -781,6 +793,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDir:       workingDir,
 		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{
 			Jobs:          jobService,
+			ChildEnv:      childEnv,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -866,6 +879,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		planStore,
 		durablePlans,
 		userConfig.SharePlanDir,
+		childEnv...,
 	)
 
 	showStepRunner, err := runtime.NewShowStepRunner(terraformClient, defaultTfDistribution, defaultTfVersion)
@@ -877,7 +891,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	policyCheckStepRunner, err := runtime.NewPolicyCheckStepRunner(
 		defaultTfDistribution,
 		defaultTfVersion,
-		policy.NewConfTestExecutorWorkflow(logger, binDir, &policy.ConfTestGoGetterVersionDownloader{}),
+		policy.NewConfTestExecutorWorkflow(logger, binDir, &policy.ConfTestGoGetterVersionDownloader{}, childEnv...),
 	)
 
 	if err != nil {
@@ -908,6 +922,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	projectCommandRunner := &events.DefaultProjectCommandRunner{
+		ChildEnv:                childEnv,
 		Jobs:                    jobService,
 		Execution:               execution,
 		VcsClient:               vcsClient,
@@ -916,6 +931,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		LockURLGenerator:        router,
 		Logger:                  logger,
 		InitStepRunner: &runtime.InitStepRunner{
+			ChildEnv:              childEnv,
 			TerraformExecutor:     terraformClient,
 			DefaultTFDistribution: defaultTfDistribution,
 			DefaultTFVersion:      defaultTfVersion,
@@ -1122,7 +1138,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		teamAllowlistChecker = &events.ExternalTeamAllowlistChecker{
 			Command:                     globalCfg.TeamAuthz.Command,
 			ExtraArgs:                   globalCfg.TeamAuthz.Args,
-			ExternalTeamAllowlistRunner: &runtime.DefaultExternalTeamAllowlistRunner{},
+			ExternalTeamAllowlistRunner: &runtime.DefaultExternalTeamAllowlistRunner{ChildEnv: childEnv},
 		}
 	} else if userConfig.GitlabUser != "" {
 		teamAllowlistChecker, err = command.NewTeamAllowlistChecker(userConfig.GitlabGroupAllowlist)
@@ -1208,6 +1224,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		return nil, fmt.Errorf("parsing allowed API commands: %w", err)
 	}
 	apiController := &controllers.APIController{
+		ChildEnv:                        childEnv,
 		Execution:                       execution,
 		AllowAPICommands:                allowAPICommands,
 		ProjectOutputCommandRunner:      instrumentedProjectCmdRunner,
@@ -1503,23 +1520,47 @@ func openDurableStore(config StorageDatabaseConfig, dataDir string) (*sqlstore.S
 	return sqlstore.OpenPostgresServer(connString, dataDir)
 }
 
-// heartbeatClaims checks the server lock, refreshes the claims this server
-// instance holds, then marks claims whose heartbeat has expired uncertain. The
-// server lock already made earlier claims uncertain at startup, so the sweep
-// only finds claims whose own refresh stopped. After the PostgreSQL server lock
-// is lost the refresh stops, so this server's claims expire.
-func heartbeatClaims(store *sqlstore.Store, logger logging.SimpleLogging) {
-	if err := store.VerifyServerLock(); err != nil {
-		logger.Err("verifying durable storage server lock: %v", err)
-	} else if _, err := store.RefreshClaimHeartbeats(); err != nil {
-		logger.Err("refreshing execution claim heartbeats: %v", err)
-	}
-	expired, err := store.ExpireClaims()
-	if err != nil {
-		logger.Err("sweeping expired execution claims: %v", err)
-	}
-	if expired > 0 {
-		logger.Warn("marked %d expired execution claims uncertain, verify stopped work and recover with unlock --confirm-stopped", expired)
+// claimHeartbeatStore is the part of the durable store the heartbeat uses.
+type claimHeartbeatStore interface {
+	RefreshClaimHeartbeats() (int64, error)
+	ExpireClaims() ([]sqlstore.ExpiredClaim, error)
+}
+
+// heartbeatClaims returns a function that refreshes claims with live work in
+// this process, then marks claims whose heartbeat has expired uncertain. With
+// SQLite, startup already made earlier claims uncertain, so the sweep only
+// finds claims whose own refresh stopped. With a shared PostgreSQL database
+// every server sweeps, which is how the claims of a server that stopped become
+// uncertain.
+func heartbeatClaims(store claimHeartbeatStore, sharedDatabase bool, clock func() time.Time, logger logging.SimpleLogging) func() {
+	var lastRefresh, sweepAfter time.Time
+	return func() {
+		if _, err := store.RefreshClaimHeartbeats(); err != nil {
+			lastRefresh = time.Time{}
+			logger.Err("refreshing execution claim heartbeats: %v", err)
+			return
+		}
+		now := clock()
+		if sharedDatabase {
+			// A new or reconnecting server gives peers time to renew their claims.
+			// A long gap also covers a process that missed heartbeat ticks.
+			if lastRefresh.IsZero() || now.Sub(lastRefresh) >= 2*sqlstore.ClaimHeartbeatInterval {
+				sweepAfter = now.Add(sqlstore.ClaimExpiry)
+			}
+			lastRefresh = now
+			if now.Before(sweepAfter) {
+				return
+			}
+		}
+		expired, err := store.ExpireClaims()
+		if err != nil {
+			logger.Err("sweeping expired execution claims: %v", err)
+		}
+		for _, claim := range expired {
+			logger.With("repo", claim.Repo, "pull", claim.PullNumber, "pull-url", claim.PullURL,
+				"command", claim.Command, "previous-instance", claim.ServerInstanceID, "last-heartbeat", claim.HeartbeatAt).
+				Warn("marked expired execution claim uncertain, verify stopped work and recover with unlock --confirm-stopped")
+		}
 	}
 }
 

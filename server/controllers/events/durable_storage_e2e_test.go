@@ -20,7 +20,8 @@ import (
 	. "github.com/petergtz/pegomock/v4"
 	"github.com/runatlantis/atlantis/server"
 	events_controllers "github.com/runatlantis/atlantis/server/controllers/events"
-	"github.com/runatlantis/atlantis/server/core/runtime"
+	"github.com/runatlantis/atlantis/server/core/artifacts"
+	runtimemocks "github.com/runatlantis/atlantis/server/core/runtime/mocks"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
 	"github.com/runatlantis/atlantis/server/core/sqlstore/sqlstoretest"
 	"github.com/runatlantis/atlantis/server/events"
@@ -33,12 +34,17 @@ import (
 
 // durableE2E holds one server's durable-storage runtime. Reusing DataDir in a
 // second setup restarts the server against the same database.
+// Setting DSN instead starts another server, with its own data directory,
+// sharing that PostgreSQL database.
 type durableE2E struct {
 	DataDir   string
+	DSN       string
 	Store     *sqlstore.Store
 	Jobs      *jobs.Service
 	Execution *events.ExecutionCoordinator
 	closed    bool
+	// restarted is set when setup reuses DataDir.
+	restarted bool
 }
 
 // durableDatabaseEnv selects the database for the durable e2e tests: unset for
@@ -71,7 +77,12 @@ func (d *durableE2E) open(t *testing.T) {
 	t.Helper()
 	var store *sqlstore.Store
 	var err error
-	if dsn := durableDSN(t, d.DataDir); dsn != "" {
+	dsn := d.DSN
+	if dsn == "" {
+		dsn = durableDSN(t, d.DataDir)
+	}
+	if dsn != "" {
+		d.DSN = dsn
 		store, err = sqlstore.OpenPostgresServer(dsn, d.DataDir)
 	} else {
 		store, err = sqlstore.OpenServer(d.DataDir)
@@ -79,6 +90,13 @@ func (d *durableE2E) open(t *testing.T) {
 	Ok(t, err)
 	// Startup marks work left by a previous process uncertain, as the server does.
 	Ok(t, store.MarkPreviousExecutionsUncertain())
+	if dsn != "" && d.restarted {
+		// On PostgreSQL the previous process's claims stay active until their
+		// heartbeat expires. Restart after the expiry, once the sweep has run.
+		sqlstoretest.AgeHeartbeats(t, dsn, "server_instance_id <> $1", store.InstanceID())
+		_, err := store.ExpireClaims()
+		Ok(t, err)
+	}
 	d.Store = store
 	d.Jobs = &jobs.Service{Store: store}
 	d.Execution = &events.ExecutionCoordinator{Store: store}
@@ -101,6 +119,9 @@ type durableServer struct {
 	vcs       *vcsmocks.MockClient
 	workspace *events.FileWorkspace
 	storage   *durableE2E
+	// hooks is this server's pre-workflow hook runner. Setup replaces the
+	// package-level mock, so a test running two servers stubs this one.
+	hooks *runtimemocks.MockPreWorkflowHookRunner
 }
 
 func startDurableServer(t *testing.T, repoDir, headSHA string, storage *durableE2E) durableServer {
@@ -110,7 +131,7 @@ func startDurableServer(t *testing.T, repoDir, headSHA string, storage *durableE
 	workspace.TestingOverrideHeadCloneURL = fmt.Sprintf("file://%s", repoDir)
 	When(githubGetter.GetPullRequest(Any[logging.SimpleLogging](), Any[models.Repo](), Any[int]())).ThenReturn(GitHubPullRequestParsed(headSHA), nil)
 	When(vcsClient.GetModifiedFiles(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest]())).ThenReturn([]string{"main.tf"}, nil)
-	return durableServer{ctrl: ctrl, vcs: vcsClient, workspace: workspace, storage: storage}
+	return durableServer{ctrl: ctrl, vcs: vcsClient, workspace: workspace, storage: storage, hooks: mockPreWorkflowHookRunner}
 }
 
 func (s durableServer) comment(t *testing.T, body string) {
@@ -171,11 +192,8 @@ func TestDurableStoragePlanSurvivesRestart(t *testing.T) {
 	locks, err := storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
-	// Apply uses the persisted inventory, not plan files found on disk.
-	pull := models.PullRequest{Num: 2, BaseRepo: models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}}
-	clone, err := first.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	Ok(t, os.WriteFile(filepath.Join(clone, "unrelated.tfplan"), []byte("unregistered plan"), 0o600))
+	// The plan left no checkout behind, so apply can only use the saved plan.
+	Equals(t, 0, len(pullDirs(t, first)))
 	first.storage.stop(t)
 
 	restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: storage.DataDir})
@@ -187,28 +205,6 @@ func TestDurableStoragePlanSurvivesRestart(t *testing.T) {
 	locks, err = restarted.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
-}
-
-func durablePlanPath(t *testing.T, s durableServer, pull models.PullRequest, dir string) string {
-	t.Helper()
-	plans, err := s.storage.Store.PendingPlanArtifacts(pull.BaseRepo, pull.Num, nil)
-	Ok(t, err)
-	Equals(t, 1, len(plans))
-	return filepath.Join(runtime.ArtifactDir(dir, "default", ""), "default.tfplan")
-}
-
-func TestDurableStorageRestoresAlteredPlanFile(t *testing.T) {
-	skipUnlessDurableE2E(t)
-	repoDir, headSHA := initializeRepo(t, "simple")
-	s := startDurableServer(t, repoDir, headSHA, &durableE2E{})
-	s.open(t, headSHA)
-	lastReplyContains(t, s, "Plan: 3 to add")
-	pull := models.PullRequest{Num: 2, BaseRepo: models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}}
-	clone, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	Ok(t, os.WriteFile(durablePlanPath(t, s, pull, clone), []byte("altered"), 0o600))
-	s.comment(t, "atlantis apply")
-	lastReplyContains(t, s, "Apply complete!")
 }
 
 // Plans live in the database, so apply works after the restarted server
@@ -258,6 +254,8 @@ func TestDurableStoragePlanSurvivesLostCheckout(t *testing.T) {
 }
 
 func TestDurableStorageApplyInitialization(t *testing.T) {
+	// Every apply starts from a new checkout, so a workflow that skips init
+	// has no initialized working directory.
 	const withoutInit = `
     apply:
       steps:
@@ -275,8 +273,7 @@ func TestDurableStorageApplyInitialization(t *testing.T) {
         - init
         - run: 'test "$(cat "$ARTIFACTS_DIR/build/lambda.zip")" = payload && test -f "$PLANFILE" && test -s "$SHOWFILE"'
         - apply`,
-		"without init in new checkout":      withoutInit,
-		"without init in original checkout": withoutInit,
+		"without init": withoutInit,
 	} {
 		t.Run(name, func(t *testing.T) {
 			skipUnlessDurableE2E(t)
@@ -291,13 +288,11 @@ func TestDurableStorageApplyInitialization(t *testing.T) {
 			first := startDurableServer(t, repoDir, headSHA, storage)
 			first.open(t, headSHA)
 			lastReplyContains(t, first, "Plan: 3 to add")
+			Equals(t, 0, len(pullDirs(t, first)))
 			first.storage.stop(t)
-			if name != "without init in original checkout" {
-				Ok(t, os.RemoveAll(filepath.Join(storage.DataDir, "repos")))
-			}
 			restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: storage.DataDir})
 			restarted.comment(t, "atlantis apply")
-			if name != "without init in new checkout" {
+			if name != "without init" {
 				lastReplyContains(t, restarted, "Apply complete!")
 			} else {
 				lastReplyContains(t, restarted, "Error:")
@@ -340,9 +335,6 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	parser := &events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}
 	pull, _, _, err := parser.ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	dir, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-
 	entered, release := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(release) })
@@ -360,8 +352,7 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	}
 
 	ResponseContains(t, s.close(t), 200, "Pull request cleaned successfully")
-	_, err = os.Stat(durablePlanPath(t, s, pull, dir))
-	Ok(t, err)
+	Assert(t, len(pullDirs(t, s)) == 1, "close removed the working directory of a running command")
 	locks, err := s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
@@ -375,8 +366,7 @@ func TestDurableStorageCloseDefersCleanupUntilClaimReleases(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("command did not finish")
 	}
-	_, err = os.Stat(dir)
-	Assert(t, os.IsNotExist(err), "deferred close kept the checkout: %v", err)
+	Assert(t, len(pullDirs(t, s)) == 0, "deferred close kept the checkout")
 	locks, err = s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 0, len(locks))
@@ -407,9 +397,6 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 	parser := &events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}
 	pull, _, _, err := parser.ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	dir, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-
 	entered, release := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(release) })
@@ -430,6 +417,7 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 		t.Fatal("command did not enter its post-workflow hook")
 	}
 	ResponseContains(t, s.close(t), 200, "Pull request cleaned successfully")
+	Assert(t, len(pullDirs(t, s)) == 1, "close removed the working directory of a running command")
 	unblock.Do(func() { close(release) })
 	select {
 	case <-done:
@@ -438,18 +426,46 @@ func TestDurableStorageFailedCloseCleanupSparesNextCommand(t *testing.T) {
 	}
 	Equals(t, int32(1), cleanups.Load())
 
-	// The PR is reopened and planned again.
+	// The PR is reopened and planned again. The plan is durable; its checkout
+	// lasts only for the command.
 	s.comment(t, "atlantis plan")
 	lastReplyContains(t, s, "Plan: 3 to add")
 	Equals(t, int32(1), cleanups.Load())
-	_, err = os.Stat(durablePlanPath(t, s, pull, dir))
-	Ok(t, err)
+	Assert(t, len(pullDirs(t, s)) == 0, "checkout outlived its command")
+	Equals(t, 1, len(pendingPlans(t, s, headSHA)))
 	locks, err := s.storage.Store.List()
 	Ok(t, err)
 	Equals(t, 1, len(locks))
 	status, err := s.storage.Store.GetPullStatus(pull)
 	Ok(t, err)
 	Assert(t, status != nil, "the fresh plan lost its pull status")
+}
+
+// pullDirs lists working directories for the test pull request (number 2).
+// pendingPlans lists the plans saved for the test pull at revision.
+func pendingPlans(t *testing.T, s durableServer, revision string) []artifacts.PlanArtifact {
+	t.Helper()
+	repo := models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}
+	saved, err := s.storage.Store.PendingPlanArtifacts(repo, 2, nil)
+	Ok(t, err)
+	var plans []artifacts.PlanArtifact
+	for _, plan := range saved {
+		if plan.Revision == revision {
+			plans = append(plans, plan)
+		}
+	}
+	return plans
+}
+
+func pullWorkingDir(s durableServer) string {
+	return filepath.Join(s.storage.DataDir, "repos")
+}
+
+func pullDirs(t *testing.T, s durableServer) []string {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(pullWorkingDir(s), "*", "runatlantis", "atlantis-tests", "2"))
+	Ok(t, err)
+	return dirs
 }
 
 func TestDurableStorageCancelKeepsActiveOwnership(t *testing.T) {
@@ -508,25 +524,20 @@ func TestDurableStorageRecoveryDiscardsPlansWithRepoLockingDisabled(t *testing.T
 	Equals(t, 0, len(locks))
 	pull, _, _, err := (&events.EventParser{GithubUser: "github-user", GithubToken: "github-token"}).ParseGithubPull(logging.NewNoopLogger(t), GitHubPullRequestParsed(headSHA))
 	Ok(t, err)
-	workingDir, err := first.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	plan := durablePlanPath(t, first, pull, workingDir)
-	_, err = os.Stat(plan)
-	Ok(t, err)
+	// The checkout lasts one command; the plan survives in durable storage.
+	Equals(t, 0, len(pullDirs(t, first)))
+	Equals(t, 1, len(pendingPlans(t, first, headSHA)))
 	Ok(t, storage.Store.AcquireClaim(pull, "interrupted-owner", "plan"))
 	storage.stop(t)
 
 	restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: storage.DataDir})
 	restarted.comment(t, "atlantis unlock --confirm-stopped")
 	lastReplyContains(t, restarted, "plans discarded")
-	_, err = os.Stat(filepath.Dir(plan))
-	Assert(t, os.IsNotExist(err), "expected artifact directory to be removed, got %v", err)
+	Equals(t, 0, len(pendingPlans(t, restarted, headSHA)))
 	status, err := restarted.storage.Store.GetPullStatus(pull)
 	Ok(t, err)
 	Equals(t, models.DiscardedPlanStatus, status.Projects[0].Status)
 	Equals(t, "", status.Projects[0].PlanHash)
-	_, err = os.Stat(filepath.Join(workingDir, ".git"))
-	Ok(t, err)
 }
 
 func TestDurableStoragePlanInvalidationScope(t *testing.T) {
@@ -555,22 +566,11 @@ func TestDurableStoragePlanInvalidationScope(t *testing.T) {
 		}
 		return artifact.Content
 	}
-	clone, err := s.workspace.GetWorkingDir(storedPull.BaseRepo, storedPull, "default")
-	Ok(t, err)
-	original, err := storage.Store.PendingPlanArtifacts(storedPull.BaseRepo, storedPull.Num, nil)
-	Ok(t, err)
-	Equals(t, 2, len(original))
-	stale := filepath.Join(runtime.ArtifactDir(filepath.Join(clone, "a"), "default", "a"), "old.zip")
-	Ok(t, os.WriteFile(stale, []byte("old"), 0600))
+	Equals(t, 2, len(pendingPlans(t, s, head)))
 	originalB := lookup("b")
 	Assert(t, len(originalB) > 0, "initial plan for B missing")
 	s.comment(t, "atlantis plan -p a")
 	lastReplyContains(t, s, "Plan: 1 to add")
-	_, err = os.Stat(stale)
-	Assert(t, os.IsNotExist(err), "targeted replan left old files")
-	Assert(t, !bytes.Contains(lookup("a"), []byte("old.zip")), "replan archived stale files")
-	_, err = os.Stat(runtime.ArtifactDir(filepath.Join(clone, "b"), "default", "b"))
-	Ok(t, err)
 	Assert(t, bytes.Equal(originalB, lookup("b")), "targeted plan of A changed B's plan")
 	When(s.vcs.GetModifiedFiles(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest]())).ThenReturn([]string{"a/main.tf"}, nil)
 	s.comment(t, "atlantis plan")
@@ -586,9 +586,10 @@ func TestDurableStorageSharedProjectDirectory(t *testing.T) {
 	Ok(t, os.Remove(filepath.Join(repo, "versions.tf")))
 	Ok(t, os.WriteFile(filepath.Join(repo, "main.tf"), []byte("resource \"terraform_data\" \"example\" { input = true }\n"), 0600))
 	target := t.TempDir()
+	failReplan := filepath.Join(t.TempDir(), "fail-replan")
 	Ok(t, os.WriteFile(filepath.Join(target, "sentinel"), []byte("keep"), 0600))
 	Ok(t, os.Symlink(target, filepath.Join(repo, ".atlantis-a-default")))
-	cfg := `version: 3
+	cfg := fmt.Sprintf(`version: 3
 projects:
 - dir: .
   name: a
@@ -599,10 +600,10 @@ workflows:
   guarded:
     plan:
       steps:
-      - run: test ! -f fail-replan
+      - run: test ! -f %q
       - init
       - plan
-`
+`, failReplan)
 	Ok(t, os.WriteFile(filepath.Join(repo, "atlantis.yaml"), []byte(cfg), 0600))
 	runCmd(t, repo, "git", "add", "-A")
 	runCmd(t, repo, "git", "commit", "-m", "share project directory")
@@ -611,33 +612,28 @@ workflows:
 	s.open(t, head)
 	lastReplyContains(t, s, "Plan: 1 to add")
 	pull := models.PullRequest{Num: 2, BaseRepo: models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}}
-	clone, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
-	a := runtime.ArtifactDir(clone, "default", "a")
-	info, err := os.Lstat(a)
-	Ok(t, err)
-	Assert(t, info.IsDir(), "plan did not replace symlink")
+	// The plan replaced the committed symlink without writing through it.
 	entries, err := os.ReadDir(target)
 	Ok(t, err)
 	Equals(t, 1, len(entries))
 	Equals(t, "sentinel", entries[0].Name())
-	b := filepath.Join(runtime.ArtifactDir(clone, "default", "b"), "b-default.tfplan")
-	before, err := os.ReadFile(b)
-	Ok(t, err)
-	Ok(t, os.WriteFile(filepath.Join(clone, "fail-replan"), nil, 0600))
+	lookup := func(name string) []byte {
+		artifact, err := s.storage.Store.PlanArtifact(pull, models.NewProject(pull.BaseRepo.FullName, ".", name), "default")
+		Ok(t, err)
+		if artifact == nil {
+			return nil
+		}
+		return artifact.Content
+	}
+	before := lookup("b")
+	Assert(t, len(before) > 0, "initial plan for b missing")
+	Ok(t, os.WriteFile(failReplan, nil, 0600))
 	s.comment(t, "atlantis plan -p a")
 	lastReplyContains(t, s, "exit status 1")
-	Ok(t, os.Mkdir(a, 0700))
-	Ok(t, os.WriteFile(filepath.Join(a, "a-default.tfplan"), before, 0600)) //nolint:gosec // G703: the path is inside the test checkout
 	s.comment(t, "atlantis apply -p a")
 	lastReplyContains(t, s, "run `atlantis plan`")
-	_, err = os.Stat(a)
-	Assert(t, os.IsNotExist(err), "apply left a stale directory")
-	after, err := os.ReadFile(b)
-	Ok(t, err)
-	Assert(t, bytes.Equal(before, after), "replanning a changed b")
-	plans, err := s.storage.Store.PendingPlanArtifacts(pull.BaseRepo, pull.Num, nil)
-	Ok(t, err)
+	Assert(t, bytes.Equal(before, lookup("b")), "replanning a changed b")
+	plans := pendingPlans(t, s, head)
 	Equals(t, 1, len(plans))
 	Equals(t, "b", plans[0].ProjectName)
 	s.comment(t, "atlantis apply -p b")
@@ -667,6 +663,9 @@ func TestDurableStorageMergePlanDivergence(t *testing.T) {
 				cfg += fmt.Sprintf("- name: %s\n  dir: %s\n  apply_requirements: [undiverged]\n  autoplan:\n    when_modified: ['*.tf']\n", name, name)
 				if name == "b" && tc.separateWorkspace {
 					cfg += "  workspace: staging\n"
+					// Keep the workspace in a backend that outlives the checkout.
+					backend := fmt.Sprintf("terraform {\n  backend \"local\" {\n    workspace_dir = %q\n  }\n}\n", t.TempDir())
+					Ok(t, os.WriteFile(filepath.Join(repo, name, "backend.tf"), []byte(backend), 0600))
 				}
 			}
 			Ok(t, os.WriteFile(filepath.Join(repo, "atlantis.yaml"), []byte(cfg), 0600))
@@ -822,32 +821,25 @@ projects:
 
 func TestDurableStorageStateChangesDiscardArtifacts(t *testing.T) {
 	skipUnlessDurableE2E(t)
-	repo, head := initializeRepo(t, "import-single-project")
+	repo, _ := initializeRepo(t, "import-single-project")
+	// Keep the state in a backend that outlives the checkout.
+	backend := fmt.Sprintf("terraform {\n  backend \"local\" {\n    path = %q\n  }\n}\n", filepath.Join(t.TempDir(), "terraform.tfstate"))
+	Ok(t, os.WriteFile(filepath.Join(repo, "backend.tf"), []byte(backend), 0600))
+	runCmd(t, repo, "git", "add", "-A")
+	runCmd(t, repo, "git", "commit", "-m", "configure backend")
+	head := strings.TrimSpace(runCmd(t, repo, "git", "rev-parse", "HEAD"))
 	s := startDurableServer(t, repo, head, &durableE2E{})
 	s.open(t, head)
-	pull := models.PullRequest{Num: 2, BaseRepo: models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}}
-	clone, err := s.workspace.GetWorkingDir(pull.BaseRepo, pull, "default")
-	Ok(t, err)
 	for i, cmd := range []string{"atlantis import random_id.dummy1 AA", "atlantis state rm random_id.dummy1"} {
 		if i > 0 {
 			s.comment(t, "atlantis plan")
 		}
 		lastReplyContains(t, s, "Plan:")
-		dir := filepath.Dir(durablePlanPath(t, s, pull, clone))
-		_, err := os.Stat(dir)
-		Ok(t, err)
+		Equals(t, 1, len(pendingPlans(t, s, head)))
 		s.comment(t, cmd)
-		_, err = os.Stat(dir)
-		Assert(t, os.IsNotExist(err), "%s left artifacts on disk: %v", cmd, s.replies())
-		plans, err := s.storage.Store.PendingPlanArtifacts(pull.BaseRepo, pull.Num, nil)
-		Ok(t, err)
-		Equals(t, 0, len(plans))
-		Ok(t, os.Mkdir(dir, 0700))
-		Ok(t, os.WriteFile(filepath.Join(dir, "default.tfplan"), []byte("stale"), 0600))
+		Equals(t, 0, len(pendingPlans(t, s, head)))
 		s.comment(t, "atlantis apply -d .")
 		lastReplyContains(t, s, "run `atlantis plan`")
-		_, err = os.Stat(dir)
-		Assert(t, os.IsNotExist(err), "apply retained orphaned files")
 	}
 }
 
@@ -916,20 +908,20 @@ workflows:
 	storage := &durableE2E{}
 	s := startDurableServer(t, repo, head, storage)
 	s.open(t, head)
-	if planPath == "$ARTIFACTS_DIR/own.plan" {
-		lastReplyContains(t, s, "without writing $PLANFILE")
-		return
-	}
 	lastReplyContains(t, s, "Plan: 1 to add")
 	repoID := models.Repo{FullName: "runatlantis/atlantis-tests", VCSHost: models.VCSHost{Hostname: "github.com", Type: models.Github}}
 	plans, err := storage.Store.PendingPlanArtifacts(repoID, 2, nil)
 	Ok(t, err)
-	if planPath == "$PLANFILE" {
-		Equals(t, 1, len(plans))
-		s.comment(t, "atlantis apply")
-	} else {
-		Equals(t, 0, len(plans))
-		s.comment(t, "atlantis apply -d .")
+	// Every successful plan saves $ARTIFACTS_DIR, with or without $PLANFILE.
+	Equals(t, 1, len(plans))
+	Equals(t, planPath == "$PLANFILE", plans[0].PlanHash != "")
+	Equals(t, 0, len(pullDirs(t, s)))
+	s.comment(t, "atlantis apply")
+	if planPath == "own.plan" {
+		// The checkout lasts one command, so a plan written outside
+		// $ARTIFACTS_DIR is gone when apply runs.
+		lastReplyContains(t, s, "own.plan")
+		return
 	}
 	lastReplyContains(t, s, "Apply complete!")
 	plans, err = storage.Store.PendingPlanArtifacts(repoID, 2, nil)

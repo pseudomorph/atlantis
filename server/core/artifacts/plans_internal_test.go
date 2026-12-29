@@ -52,6 +52,35 @@ func TestPlanServiceSavesCompletedPlan(t *testing.T) {
 	ErrContains(t, "recorded hash", RestorePlan(ctx, &records.saved, plan))
 }
 
+// A workflow that writes no plan file still saves and restores its artifacts.
+func TestPlanServiceSavesArtifactsWithoutPlanFile(t *testing.T) {
+	for _, files := range []map[string]string{{}, {"own.plan": "plan", "lambda.zip": "input"}} {
+		dir := t.TempDir()
+		for name, content := range files {
+			Ok(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0600))
+		}
+		records := &recordingPlanRecords{}
+		service := &PlanService{Records: records}
+		ctx := command.ProjectContext{Pull: models.PullRequest{HeadCommit: "head", BaseBranch: "main"}, JobID: "producer", ArtifactsDir: dir, PlanBaseCommit: "base"}
+		plan := filepath.Join(dir, "default.tfplan")
+		Ok(t, service.Save(ctx, plan, ""))
+		Equals(t, "", records.saved.PlanHash)
+		Equals(t, "base", records.saved.BaseCommit)
+		Assert(t, len(records.saved.Content) > 0, "missing archive")
+
+		Ok(t, os.WriteFile(filepath.Join(dir, "leftover"), []byte("stale"), 0600))
+		Ok(t, RestorePlan(ctx, &records.saved, plan))
+		entries, err := os.ReadDir(dir)
+		Ok(t, err)
+		Equals(t, len(files), len(entries))
+		for name, content := range files {
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			Ok(t, err)
+			Equals(t, content, string(got))
+		}
+	}
+}
+
 func TestPlanServiceRestoresRemotePlan(t *testing.T) {
 	plan := filepath.Join(t.TempDir(), "default.tfplan")
 	output := []byte("Atlantis: this plan was created by remote ops\nPlan: 1 to add")
@@ -92,12 +121,21 @@ func TestRestorePlanRejectsInvalidPlanBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestRestorePlanRefusesLinkedArtifactDirectory(t *testing.T) {
+// A repository can commit a symlink at the artifact path, and every durable
+// command starts from a new checkout.
+func TestRestorePlanReplacesLinkedArtifactDirectory(t *testing.T) {
 	target := t.TempDir()
+	Ok(t, os.WriteFile(filepath.Join(target, "sentinel"), []byte("keep"), 0600))
 	dir := filepath.Join(t.TempDir(), ".atlantis-default")
 	Ok(t, os.Symlink(target, dir))
 	ctx := command.ProjectContext{ArtifactsDir: dir}
-	ErrContains(t, "invalid artifact directory", RestorePlan(ctx, &PlanArtifact{}, filepath.Join(dir, "default.tfplan")))
+	Ok(t, RestorePlan(ctx, nil, filepath.Join(dir, "default.tfplan")))
+	info, err := os.Lstat(dir)
+	Ok(t, err)
+	Assert(t, info.IsDir(), "restore kept the symlink")
+	entries, err := os.ReadDir(target)
+	Ok(t, err)
+	Equals(t, 1, len(entries))
 }
 
 func TestPlanServiceRejectsLinkedPlan(t *testing.T) {

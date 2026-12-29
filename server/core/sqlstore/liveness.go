@@ -4,6 +4,7 @@
 package sqlstore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,6 +21,8 @@ const (
 	// the sweep marks it uncertain. It spans several missed heartbeats so that a
 	// slow transaction or a busy database does not expire a live claim.
 	ClaimExpiry = 2 * time.Minute
+	// Leave time for both refresh and expiry before the next heartbeat.
+	claimDatabaseTimeout = ClaimHeartbeatInterval / 3
 )
 
 // InstanceID identifies this server process in the claims, jobs and recovery
@@ -50,22 +53,20 @@ func (s *Store) TrackClaim(executionID string) func() {
 // RefreshClaimHeartbeats refreshes only active claims with live work in this
 // process. A sweep or recovery can change a claim without it being revived.
 func (s *Store) RefreshClaimHeartbeats() (int64, error) {
-	if err := s.checkServerLock(); err != nil {
-		return 0, err
-	}
 	s.claimMu.Lock()
 	ids := slices.Collect(maps.Keys(s.liveClaims))
 	s.claimMu.Unlock()
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	now, err := databaseNow(s.db)
+	ctx, cancel := context.WithTimeout(context.Background(), claimDatabaseTimeout)
+	defer cancel()
+	database := s.db.WithContext(ctx)
+	// Idle servers also check connectivity because they sweep peer claims.
+	now, err := databaseNow(database)
 	if err != nil {
 		return 0, err
 	}
 	var count int64
 	for batch := range slices.Chunk(ids, 500) {
-		result := s.db.Model(&executionClaim{}).Where("server_instance_id = ? AND state = ? AND execution_id IN ?", s.instance, "active", batch).Update("heartbeat_at", now)
+		result := database.Model(&executionClaim{}).Where("server_instance_id = ? AND state = ? AND execution_id IN ?", s.instance, "active", batch).Update("heartbeat_at", now)
 		if result.Error != nil {
 			return count, result.Error
 		}
@@ -74,26 +75,44 @@ func (s *Store) RefreshClaimHeartbeats() (int64, error) {
 	return count, nil
 }
 
+// ExpiredClaim identifies a claim the sweep committed as uncertain.
+type ExpiredClaim struct {
+	Repo             string
+	PullNumber       int
+	PullURL          string
+	Command          string
+	ServerInstanceID string
+	HeartbeatAt      time.Time
+}
+
 // ExpireClaims marks active claims whose heartbeat is older than the expiry
 // uncertain and seals their open logs as interrupted. It never transfers a
 // claim: an expired claim requires the audited stopped-work recovery, because a
 // missing heartbeat does not prove that Terraform children stopped.
-func (s *Store) ExpireClaims() (int, error) {
-	now, err := databaseNow(s.db)
+// It returns every committed transition, including when a later one fails.
+func (s *Store) ExpireClaims() ([]ExpiredClaim, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), claimDatabaseTimeout)
+	defer cancel()
+	database := s.db.WithContext(ctx)
+	now, err := databaseNow(database)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var candidates []executionClaim
-	if err := s.db.Where("state = ?", "active").Order("pull_id").Find(&candidates).Error; err != nil {
-		return 0, err
+	var candidates []struct {
+		PullID, ExecutionID, Repo, PullURL string
+		PullNumber                         int
 	}
-	expired := 0
+	if err := database.Table("execution_claims").
+		Select("execution_claims.pull_id, execution_claims.execution_id, repositories.full_name AS repo, pulls.number AS pull_number, pulls.url AS pull_url").
+		Joins("JOIN pulls ON pulls.id = execution_claims.pull_id JOIN repositories ON repositories.id = pulls.repository_id").
+		Where("execution_claims.state = ? AND execution_claims.heartbeat_at < ?", "active", now.Add(-s.claimExpiry)).
+		Order("execution_claims.pull_id").Find(&candidates).Error; err != nil {
+		return nil, err
+	}
+	var expired []ExpiredClaim
 	for _, candidate := range candidates {
-		if !claimExpired(candidate, now, s.claimExpiry) {
-			continue
-		}
-		swept := false
-		err := s.db.Transaction(func(tx *gorm.DB) error {
+		var swept *ExpiredClaim
+		err := database.Transaction(func(tx *gorm.DB) error {
 			claim, err := lockClaim(tx, candidate.PullID)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
@@ -112,14 +131,21 @@ func (s *Store) ExpireClaims() (int, error) {
 			if err := expireClaim(tx, claim, now); err != nil {
 				return err
 			}
-			swept = true
+			swept = &ExpiredClaim{
+				Repo:             candidate.Repo,
+				PullNumber:       candidate.PullNumber,
+				PullURL:          candidate.PullURL,
+				Command:          claim.CommandName,
+				ServerInstanceID: claim.ServerInstanceID,
+				HeartbeatAt:      claim.HeartbeatAt,
+			}
 			return nil
 		})
 		if err != nil {
 			return expired, fmt.Errorf("expiring execution claim: %w", err)
 		}
-		if swept {
-			expired++
+		if swept != nil {
+			expired = append(expired, *swept)
 		}
 	}
 	return expired, nil

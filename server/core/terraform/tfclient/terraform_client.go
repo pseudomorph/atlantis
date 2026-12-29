@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-config-inspect/tfconfig"
 	"github.com/mitchellh/go-homedir"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 
 	"github.com/runatlantis/atlantis/server/core/runtime/models"
 	"github.com/runatlantis/atlantis/server/core/terraform"
@@ -54,6 +55,7 @@ type Client interface {
 }
 
 type DefaultClient struct {
+	childEnv execenv.Filter
 	// Distribution handles logic specific to the TF distribution being used by Atlantis
 	distribution terraform.Distribution
 
@@ -116,7 +118,9 @@ func NewClientWithDefaultVersion(
 	usePluginCache bool,
 	fetchAsync bool,
 	projectCmdOutputHandler jobs.ProjectCommandOutputHandler,
+	excludedEnv ...string,
 ) (*DefaultClient, error) {
+	childEnv := execenv.Filter(excludedEnv)
 	var finalDefaultVersion *version.Version
 	var localVersion *version.Version
 	versions := make(map[string]string)
@@ -129,7 +133,7 @@ func NewClientWithDefaultVersion(
 		return nil, fmt.Errorf("%s not found in $PATH. Set --%s or download terraform from https://developer.hashicorp.com/terraform/downloads", distribution.BinName(), defaultVersionFlagName)
 	}
 	if err == nil {
-		localVersion, err = getVersion(localPath, distribution.BinName())
+		localVersion, err = getVersion(localPath, distribution.BinName(), childEnv)
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +155,7 @@ func NewClientWithDefaultVersion(
 		ensureVersionFunc := func() {
 			// Since ensureVersion might end up downloading terraform,
 			// we call it asynchronously so as to not delay server startup.
-			_, err := ensureVersion(log, distribution, versions, versionLocks, &versionsLock, &downloadLock, defaultVersion, binDir, tfDownloadURL, tfDownloadAllowed, true)
+			_, err := ensureVersion(log, distribution, versions, versionLocks, &versionsLock, &downloadLock, defaultVersion, binDir, tfDownloadURL, tfDownloadAllowed, true, childEnv)
 			if err != nil {
 				log.Err("could not download %s %s: %s", distribution.BinName(), defaultVersion.String(), err)
 			}
@@ -175,6 +179,7 @@ func NewClientWithDefaultVersion(
 		}
 	}
 	return &DefaultClient{
+		childEnv:                childEnv,
 		distribution:            distribution,
 		defaultVersion:          finalDefaultVersion,
 		terraformPluginCacheDir: cacheDir,
@@ -242,6 +247,7 @@ func NewClient(
 	tfDownloadAllowed bool,
 	usePluginCache bool,
 	projectCmdOutputHandler jobs.ProjectCommandOutputHandler,
+	excludedEnv ...string,
 ) (*DefaultClient, error) {
 	return NewClientWithDefaultVersion(
 		log,
@@ -257,6 +263,7 @@ func NewClient(
 		usePluginCache,
 		true,
 		projectCmdOutputHandler,
+		excludedEnv...,
 	)
 }
 
@@ -365,7 +372,7 @@ func (c *DefaultClient) EnsureVersion(log logging.SimpleLogging, d terraform.Dis
 	}
 
 	d = c.effectiveDistribution(d)
-	_, err := ensureVersion(log, d, c.versions, c.versionLocks, c.versionsLock, c.downloadLock, v, c.binDir, c.downloadBaseURL, c.downloadAllowed, true)
+	_, err := ensureVersion(log, d, c.versions, c.versionLocks, c.versionsLock, c.downloadLock, v, c.binDir, c.downloadBaseURL, c.downloadAllowed, true, c.childEnv)
 	if err != nil {
 		return err
 	}
@@ -444,7 +451,7 @@ func (c *DefaultClient) prepCmd(log logging.SimpleLogging, d terraform.Distribut
 	} else {
 		var err error
 		d = c.effectiveDistribution(d)
-		binPath, err = ensureVersion(log, d, c.versions, c.versionLocks, c.versionsLock, c.downloadLock, v, c.binDir, c.downloadBaseURL, c.downloadAllowed, true)
+		binPath, err = ensureVersion(log, d, c.versions, c.versionLocks, c.versionsLock, c.downloadLock, v, c.binDir, c.downloadBaseURL, c.downloadAllowed, true, c.childEnv)
 		if err != nil {
 			return nil, "", nil, err
 		}
@@ -473,6 +480,7 @@ func (c *DefaultClient) prepCmd(log logging.SimpleLogging, d terraform.Distribut
 		envVars = append(envVars, fmt.Sprintf("%s=%s", key, val))
 	}
 
+	envVars = c.childEnv.Apply(envVars)
 	argv := make([]string, 0, len(args)+1)
 	argv = append(argv, binPath)
 	expand := envLookup(envVars)
@@ -595,6 +603,7 @@ func ensureVersion(
 	downloadURL string,
 	downloadsAllowed bool,
 	redownloadOnFailedExecution bool,
+	childEnv execenv.Filter,
 ) (string, error) {
 	if dist == nil {
 		return "", errors.New("terraform distribution is nil")
@@ -609,25 +618,25 @@ func ensureVersion(
 	}
 
 	binName := dist.BinName()
-	if err := validateVersionBinary(binPath, binName); err == nil {
+	if err := validateVersionBinary(binPath, binName, childEnv); err == nil {
 		return binPath, nil
 	} else if !downloadsAllowed {
 		return "", invalidVersionBinaryError(binPath, binName, err)
 	}
 
 	log.Warn("%s binary %s failed execution validation, attempting to re-download", binName, binPath)
-	binPath, err = redownloadVersionBinary(log, dist, versions, versionLocks, versionsLock, downloadLock, v, binPath, binDir, downloadURL)
+	binPath, err = redownloadVersionBinary(log, dist, versions, versionLocks, versionsLock, downloadLock, v, binPath, binDir, downloadURL, childEnv)
 	if err != nil {
 		return "", err
 	}
-	if err := validateVersionBinary(binPath, binName); err != nil {
+	if err := validateVersionBinary(binPath, binName, childEnv); err != nil {
 		return "", invalidVersionBinaryError(binPath, binName, err)
 	}
 	return binPath, nil
 }
 
-func validateVersionBinary(binPath string, binName string) error {
-	_, err := getVersion(binPath, binName)
+func validateVersionBinary(binPath string, binName string, childEnv execenv.Filter) error {
+	_, err := getVersion(binPath, binName, childEnv)
 	return err
 }
 
@@ -711,6 +720,7 @@ func redownloadVersionBinary(
 	binPath string,
 	binDir string,
 	downloadURL string,
+	childEnv execenv.Filter,
 ) (string, error) {
 	versionLock := getVersionOperationLock(versionLocks, versionsLock, v)
 	versionLock.Lock()
@@ -719,7 +729,7 @@ func redownloadVersionBinary(
 	if currentPath, ok := getVersionBinaryPath(versions, versionsLock, v); ok && currentPath != binPath {
 		return currentPath, nil
 	} else if ok {
-		if err := validateVersionBinary(currentPath, dist.BinName()); err == nil {
+		if err := validateVersionBinary(currentPath, dist.BinName(), childEnv); err == nil {
 			return currentPath, nil
 		}
 	}
@@ -833,11 +843,11 @@ func isAsyncEligibleCommand(cmd string) bool {
 	return false
 }
 
-func getVersion(tfBinary string, binName string) (*version.Version, error) {
+func getVersion(tfBinary string, binName string, childEnv execenv.Filter) (*version.Version, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tfBinary, "version") // #nosec
-	cmd.Env = terraformVersionEnv(os.Environ())
+	cmd.Env = childEnv.Apply(terraformVersionEnv(os.Environ()))
 	versionOutBytes, err := cmd.Output()
 	versionOutput := string(versionOutBytes)
 	if ctx.Err() == context.DeadlineExceeded {

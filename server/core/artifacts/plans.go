@@ -16,6 +16,7 @@ import (
 )
 
 // PlanArtifact is one project's completed plan. Content holds the ZIP archive.
+// PlanHash is empty when the workflow wrote no plan file to the archive.
 type PlanArtifact struct {
 	Directory, ProjectName, Workspace string
 	Revision, BaseBranch, BaseCommit  string
@@ -62,13 +63,8 @@ func RestorePlan(ctx command.ProjectContext, artifact *PlanArtifact, planPath st
 	if ctx.ArtifactsDir == "" || dir != ctx.ArtifactsDir {
 		return errors.New("unexpected plan directory")
 	}
-	info, err := os.Lstat(dir)
-	if err == nil && !info.IsDir() {
-		return errors.New("invalid artifact directory")
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
+	// A new checkout can hold a committed file or symlink at this path.
+	// RemoveAll deletes a symlink without following it.
 	if artifact == nil {
 		if err := os.RemoveAll(dir); err != nil {
 			return err
@@ -91,12 +87,14 @@ func RestorePlan(ctx command.ProjectContext, artifact *PlanArtifact, planPath st
 	if err := unpackArtifacts(artifact.Content, stage); err != nil {
 		return fmt.Errorf("restoring plan artifacts: %w", err)
 	}
-	plan, err := readPlanFile(stage, name)
-	if err != nil {
-		return err
-	}
-	if sha256Hex(plan) != artifact.PlanHash {
-		return errors.New("saved plan does not match its recorded hash; run `atlantis plan` again")
+	if artifact.PlanHash != "" {
+		plan, err := readPlanFile(stage, name)
+		if err != nil {
+			return err
+		}
+		if sha256Hex(plan) != artifact.PlanHash {
+			return errors.New("saved plan does not match its recorded hash; run `atlantis plan` again")
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err

@@ -31,7 +31,8 @@ func (b *archiveBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-// Terraform plans and deployment packages are already compressed.
+// Terraform plans and deployment packages are already compressed. An empty
+// planHash means the workflow wrote no plan file, so none is required.
 func packArtifacts(dir, planName, planHash string) ([]byte, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -84,7 +85,7 @@ func packArtifacts(dir, planName, planHash string) ([]byte, error) {
 			return err
 		}
 		defer f.Close()
-		if name != planName {
+		if name != planName || planHash == "" {
 			_, err = io.Copy(dst, f)
 			return err
 		}
@@ -101,7 +102,7 @@ func packArtifacts(dir, planName, planHash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !foundPlan {
+	if !foundPlan && planHash != "" {
 		return nil, errors.New("missing plan in artifact directory")
 	}
 	if err = zw.Close(); err != nil {
