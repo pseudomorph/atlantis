@@ -13,6 +13,7 @@ import (
 	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/core/logs"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
+	"github.com/runatlantis/atlantis/server/core/sqlstore/sqlstoretest"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/jobs"
@@ -130,4 +131,50 @@ func TestDurableOutputReportsReadFailure(t *testing.T) {
 	Equals(t, "Atlantis could not read this job's log. See the server log for details.", line)
 	_, ok = <-receiver
 	Assert(t, !ok, "stream should end after the read error")
+}
+
+// A log viewer on one server follows a job that another server sharing the
+// PostgreSQL database runs, from its first line until the job finishes.
+func TestDurableOutputFollowsJobOnAnotherServer(t *testing.T) {
+	dsn := sqlstoretest.PostgresDSN(t)
+	running, err := sqlstore.OpenPostgresServer(dsn, t.TempDir())
+	Ok(t, err)
+	defer running.Close()
+	viewing, err := sqlstore.OpenPostgresServer(dsn, t.TempDir())
+	Ok(t, err)
+	defer viewing.Close()
+	runner := &jobs.Service{Store: running, Logs: &logs.Service{Records: running}}
+	defer runner.Close()
+	writer := &jobs.DurableOutputHandler{Service: runner}
+	viewer := &jobs.DurableOutputHandler{Service: &jobs.Service{Store: viewing, Logs: &logs.Service{Records: viewing}}}
+
+	repo := models.Repo{FullName: "org/repo", VCSHost: models.VCSHost{Hostname: "git.example"}}
+	pull := models.PullRequest{BaseRepo: repo, Num: 1, Execution: &models.Execution{ID: uuid.NewString()}}
+	ctx := command.ProjectContext{JobID: uuid.NewString(), CommandName: command.Version, BaseRepo: repo, Pull: pull, RepoRelDir: ".", Workspace: "default", Log: logging.NewNoopLogger(t)}
+	Ok(t, running.AcquireClaim(pull, pull.ExecutionID(), "version"))
+	Ok(t, runner.Begin(ctx))
+	Assert(t, viewer.IsKeyExists(ctx.JobID), "viewer cannot find the running job")
+	writer.Send(ctx, "first line", false)
+	receiver := make(chan string, 8)
+	go viewer.Register(ctx.JobID, receiver)
+	next := func() (string, bool) {
+		t.Helper()
+		select {
+		case line, ok := <-receiver:
+			return line, ok
+		case <-time.After(10 * time.Second):
+			t.Fatal("viewer received no output")
+			return "", false
+		}
+	}
+	line, ok := next()
+	Assert(t, ok, "viewer stopped before the first line")
+	Equals(t, "first line", line)
+	writer.Send(ctx, "second line", false)
+	line, ok = next()
+	Assert(t, ok, "viewer stopped before the second line")
+	Equals(t, "second line", line)
+	Ok(t, runner.Finish(ctx, command.ProjectCommandOutput{}))
+	_, ok = next()
+	Assert(t, !ok, "viewer kept following a finished job")
 }

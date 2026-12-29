@@ -194,9 +194,10 @@ func TestDurableStorageStartupBlocksPreviousExecution(t *testing.T) {
 	Assert(t, s.Drainer != nil, "server did not wire execution draining")
 }
 
-// With PostgreSQL the advisory lock taken at startup plays the role of the
-// SQLite file lock: a previous server's claims become uncertain, and a second
-// server against the same schema fails to start.
+// Servers may share a PostgreSQL schema. Starting one leaves claims held by
+// another server active, since that server may still be running them; the
+// expiry sweep handles claims of a server that stopped. Each server needs its
+// own data directory.
 func TestDurableStorageStartupOnPostgres(t *testing.T) {
 	dsn := sqlstoretest.PostgresDSN(t)
 	previous, err := sqlstore.OpenPostgresServer(dsn, t.TempDir())
@@ -205,17 +206,35 @@ func TestDurableStorageStartupOnPostgres(t *testing.T) {
 	Ok(t, previous.AcquireClaim(pull, pull.ExecutionID(), "plan"))
 	Ok(t, previous.Close())
 	t.Setenv("ATLANTIS_TEST_STORAGE_DSN", dsn)
-	config := func() UserConfig {
-		return UserConfig{Experiments: []string{"durable-storage"}, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: "postgres", ConnectionStringEnv: "ATLANTIS_TEST_STORAGE_DSN"}}, DataDir: t.TempDir(),
+	binDir := t.TempDir()
+	probeMarker := filepath.Join(binDir, "version-probed")
+	t.Setenv("ATLANTIS_TEST_PROBE_MARKER", probeMarker)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	//nolint:gosec // G306: the test executes this script
+	Ok(t, os.WriteFile(filepath.Join(binDir, "terraform"), []byte(`#!/bin/sh
+test -z "${ATLANTIS_TEST_STORAGE_DSN+x}" || exit 1
+printf 'Terraform v1.2.3\n'
+touch "$ATLANTIS_TEST_PROBE_MARKER"
+`), 0700))
+	config := func(dataDir string) UserConfig {
+		return UserConfig{Experiments: []string{"durable-storage"}, Storage: &StorageConfig{Database: StorageDatabaseConfig{Type: "postgres", ConnectionStringEnv: "ATLANTIS_TEST_STORAGE_DSN"}}, DataDir: dataDir,
 			AllowCommands: "plan,apply", AtlantisURL: "http://example.com", GithubHostname: "github.com", GithubUser: "user"}
 	}
-	s, err := NewServer(config(), Config{AtlantisVersion: "test"})
+	dataDir := t.TempDir()
+	s, err := NewServer(config(dataDir), Config{AtlantisVersion: "test"})
 	Ok(t, err)
 	t.Cleanup(func() { Ok(t, s.closeDatabase(time.Second)); Ok(t, s.StatsCloser.Close()) })
-	store := s.database.(*sqlstore.Store)
-	Assert(t, store.CheckClaim(pull) != nil, "startup accepted a previous execution")
-	Assert(t, store.AcquireClaim(pull, "replacement", "plan") != nil, "startup silently took over unfinished work")
-	_, err = NewServer(config(), Config{AtlantisVersion: "test"})
+	_, err = os.Stat(probeMarker)
+	Ok(t, err)
+	other, err := NewServer(config(t.TempDir()), Config{AtlantisVersion: "test"})
+	Ok(t, err)
+	t.Cleanup(func() { Ok(t, other.closeDatabase(time.Second)); Ok(t, other.StatsCloser.Close()) })
+	for _, server := range []*Server{s, other} {
+		store := server.database.(*sqlstore.Store)
+		Ok(t, store.CheckClaim(pull))
+		Assert(t, store.AcquireClaim(pull, "replacement", "plan") != nil, "startup took over another server's claim")
+	}
+	_, err = NewServer(config(dataDir), Config{AtlantisVersion: "test"})
 	ErrContains(t, "already in use by another server", err)
 }
 
@@ -270,7 +289,55 @@ func TestClaimHeartbeatRefreshesAndSweeps(t *testing.T) {
 	pull := models.PullRequest{BaseRepo: models.Repo{FullName: "org/repo"}, Num: 1, State: models.OpenPullState}
 	pull.Execution = &models.Execution{ID: uuid.NewString()}
 	Ok(t, store.AcquireClaim(pull, pull.ExecutionID(), "plan"))
-	heartbeatClaims(store, logging.NewNoopLogger(t))
+	defer store.TrackClaim(pull.ExecutionID())()
+	heartbeatClaims(store, false, time.Now, logging.NewNoopLogger(t))()
 	// A refreshed claim is live, so the sweep in the same round leaves it active.
 	Ok(t, store.CheckClaim(pull))
+}
+
+func TestSharedHeartbeatGivesPeersTimeToRefreshAfterAnOutage(t *testing.T) {
+	store := &heartbeatTestStore{}
+	now := time.Now()
+	tick := heartbeatClaims(store, true, func() time.Time { return now }, logging.NewNoopLogger(t))
+	interval := sqlstore.ClaimHeartbeatInterval
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, 0, store.sweeps)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = errors.New("database unavailable")
+	now = now.Add(interval)
+	tick()
+	Equals(t, 1, store.sweeps)
+
+	store.refreshErr = nil
+	now = now.Add(sqlstore.ClaimExpiry)
+	previousRefreshes := store.refreshes
+	for elapsed := time.Duration(0); elapsed < sqlstore.ClaimExpiry; elapsed += interval {
+		tick()
+		now = now.Add(interval)
+	}
+	Equals(t, previousRefreshes+int(sqlstore.ClaimExpiry/interval), store.refreshes)
+	Equals(t, 1, store.sweeps)
+	tick()
+	Equals(t, 2, store.sweeps)
+}
+
+type heartbeatTestStore struct {
+	refreshErr error
+	refreshes  int
+	sweeps     int
+}
+
+func (s *heartbeatTestStore) RefreshClaimHeartbeats() (int64, error) {
+	s.refreshes++
+	return 0, s.refreshErr
+}
+
+func (s *heartbeatTestStore) ExpireClaims() ([]sqlstore.ExpiredClaim, error) {
+	s.sweeps++
+	return nil, nil
 }

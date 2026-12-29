@@ -18,6 +18,7 @@ import (
 
 	"github.com/runatlantis/atlantis/server/core/config/raw"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/planstore"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/core/terraform/tfclient"
@@ -100,6 +101,7 @@ func NewInstrumentedProjectCommandBuilder(
 	planStore runtime.PlanStore,
 	durablePlans *artifacts.PlanService,
 	localSharePlanDir string,
+	excludedEnv ...string,
 ) *InstrumentedProjectCommandBuilder {
 	scope = scope.SubScope("builder")
 
@@ -135,6 +137,7 @@ func NewInstrumentedProjectCommandBuilder(
 	)
 	builder.DurablePlans = durablePlans
 	builder.LocalSharePlanDir = localSharePlanDir
+	builder.ChildEnv = execenv.Filter(excludedEnv)
 
 	return &InstrumentedProjectCommandBuilder{
 		ProjectCommandBuilder: builder,
@@ -306,6 +309,8 @@ type DefaultProjectCommandBuilder struct {
 	PlanStore runtime.PlanStore
 	// Finds saved plans. Set only with durable storage.
 	DurablePlans *artifacts.PlanService
+	// ChildEnv removes server-only variables from the git commands it runs.
+	ChildEnv execenv.Filter
 	// Builds project command contexts for Atlantis commands.
 	ProjectCommandContextBuilder ProjectCommandContextBuilder
 	// User config option: Skip cloning the repo during autoplan if there are no changes to Terraform projects.
@@ -357,7 +362,7 @@ func (p *DefaultProjectCommandBuilder) restorePullDir(pullDir string, r models.R
 		return pullDir, nil
 	}
 	planPullDir := runtime.GetPlanPullDir(p.LocalSharePlanDir, r, pull)
-	if err := utils.EnsureSubPath(filepath.Join(p.LocalSharePlanDir, workingDirPrefix), planPullDir); err != nil {
+	if err := utils.EnsureSubPath(filepath.Join(p.LocalSharePlanDir, WorkingDirPrefix), planPullDir); err != nil {
 		return "", fmt.Errorf("plan path traversal detected: %w", err)
 	}
 	return planPullDir, nil
@@ -401,7 +406,7 @@ func (p *DefaultProjectCommandBuilder) CheckAutomergeCoverage(ctx *command.Conte
 	}
 	unlock := p.WorkingDir.GitReadLock(ctx.Pull.BaseRepo, ctx.Pull, DefaultWorkspace)
 	defer unlock()
-	current, err := isBranchAtTargetRef(ctx.Log, repoDir, ctx.Pull.HeadCommit, workingDirUsesMergeCheckout(p.WorkingDir))
+	current, err := isBranchAtTargetRef(ctx.Log, repoDir, ctx.Pull.HeadCommit, workingDirUsesMergeCheckout(p.WorkingDir), p.ChildEnv)
 	if err != nil {
 		return fmt.Errorf("checking checkout revision for automerge: %w", err)
 	}
@@ -1865,8 +1870,19 @@ func (p *DefaultProjectCommandBuilder) cloneMissingWorkspaces(ctx *command.Conte
 }
 
 func (p *DefaultProjectCommandBuilder) setExpectedPlanHashes(ctx *command.Context, projCtxs []command.ProjectContext) error {
+	var checkedRestoreSupport, restoreSupported bool
 	for i := range projCtxs {
-		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, projCtxs[i].Workspace)
+		workspace := projCtxs[i].Workspace
+		repoDir, err := p.WorkingDir.GetWorkingDir(ctx.Pull.BaseRepo, ctx.Pull, workspace)
+		if p.PlanStore != nil && errors.Is(err, os.ErrNotExist) {
+			if !checkedRestoreSupport {
+				restoreSupported = !errors.Is(p.PlanStore.RestorePlans("", "", "", 0), runtime.ErrRestoreNotSupported)
+				checkedRestoreSupport = true
+			}
+			if restoreSupported {
+				repoDir, err = p.WorkingDir.Clone(ctx.Log, ctx.HeadRepo, ctx.Pull, workspace)
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("getting working directory for workspace %q: %w", projCtxs[i].Workspace, err)
 		}

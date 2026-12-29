@@ -106,10 +106,10 @@ See the [feature lifecycle ADR](/contributing/adr/0004-govern-feature-lifecycles
 ## Durable storage
 
 ::: warning Incomplete implementation
-This experiment implements the single-instance portion of ADR 0005 on SQLite
-or PostgreSQL: project locks, global command locks, PR status, job history, job
-logs, execution claims, cancellation, and saved plans. Multi-instance operation
-is not implemented yet.
+This experiment implements ADR 0005 on SQLite for one server and on PostgreSQL
+for one or more servers: project locks, global command locks, PR status, job
+history, job logs, execution claims, cancellation, and saved plans. Plans and
+logs are stored in the database; object storage is not available yet.
 Use it only for development and testing.
 :::
 
@@ -122,28 +122,32 @@ job logs, execution claims, cancellation requests, and saved plans.
 
 After a successful plan, Atlantis saves the files in
 [`$ARTIFACTS_DIR`](custom-workflows.md#native-environment-variables), including
-`$PLANFILE` when the workflow wrote one, as one
-ZIP per project and PR in SQLite. Policy checks and hooks can read the local
-files. Before apply, Atlantis verifies the archive and plan hashes and replaces
-the directory with the saved contents. Changes made after plan are lost.
+`$PLANFILE` when the workflow wrote one, as one ZIP per project and PR in the
+database. Policy checks and hooks of the same command can read the local files.
+Before apply, Atlantis verifies the archive hash, and the plan hash when the
+archive holds a plan, and replaces the directory with the saved contents.
 
-Only `$ARTIFACTS_DIR` is restored. Apply must rebuild anything else it needs.
-The [durable default](server-side-repo-config.md#workflows) runs `init` before
-`apply`. Custom workflows that omit the apply stage default to `apply` alone.
+A checkout lives for one command, so every policy check and apply starts from a
+new clone and only `$ARTIFACTS_DIR` reaches it. Apply must rebuild anything
+else it needs. The [durable default](server-side-repo-config.md#workflows) runs
+`init` before `apply`. Custom workflows that omit the apply stage default to
+`apply` alone, and a custom apply stage without `init` fails. Keep Terraform
+state and non-default workspaces in a backend outside the checkout.
 Commit `.terraform.lock.hcl` with checksums for the Atlantis platform. Otherwise
-apply in a new checkout can fail and require a new plan. For built-in plans,
-built-in apply selects an existing non-default workspace and fails if it was deleted.
+apply can fail and require a new plan. For built-in plans, built-in apply
+selects an existing non-default workspace and fails if it was deleted.
+
+A workflow that manages its own plan can skip `$PLANFILE`. Atlantis still saves
+`$ARTIFACTS_DIR`, and the apply stage reads the plan from there. Files written
+anywhere else in the checkout are deleted when the plan command ends.
 
 Atlantis discovers plans for the current head commit and base branch. With
 merge checkouts, [`undiverged`](command-requirements.md#undiverged) checks each
-plan against the base commit it used, even after a re-clone. Without this
-requirement, a rebuilt checkout can contain newer base branch files.
+plan against the base commit it used. Without this requirement, the new
+checkout can contain newer base branch files.
 
 Replanning discards the previous plan before running the workflow. A successful
-apply consumes the archive. A workflow that manages its own plan can skip
-`$PLANFILE`. Atlantis still saves `$ARTIFACTS_DIR`, without a plan hash, so
-`atlantis apply` finds the project. A plan kept outside `$ARTIFACTS_DIR` exists
-only in the original checkout.
+apply consumes the archive.
 
 With automerge, Atlantis merges only after every affected project with
 autoplan enabled has applied at the current PR head. If it can't determine the
@@ -152,7 +156,7 @@ existing automerge behavior.
 
 ### Job logs
 
-Project commands and workflow hooks write their output to SQLite while they
+Project commands and workflow hooks write their output to the database while they
 run. Output is flushed every 200 ms, at 64 KiB, and before the job completes.
 The job page reads from the database, so it shows the output after a restart.
 A crash can lose output that was still in the flush buffer. A failed log write
@@ -181,7 +185,8 @@ storage:
 
 For PostgreSQL, set `storage.database.type: postgres` and supply the connection
 string through `connection_string_env` or `connection_string_file`. Start with an
-empty schema and a fresh data directory.
+empty schema and a fresh data directory for each server. See
+[Supported topologies](#supported-topologies) before running more than one server.
 
 Supply the usual VCS credentials and repository allowlist. See
 [storage configuration](server-configuration.md#durable-storage-configuration)
@@ -191,6 +196,78 @@ or `enable-external-stores`.
 Experiment permission alone leaves the selected backend unchanged. Configuring
 `storage` without permission rejects startup. Database open or migration errors
 stop startup.
+
+### Supported topologies
+
+| Topology | Database | Data directory |
+| --- | --- | --- |
+| One server | SQLite | Local or block-backed disk |
+| One server | PostgreSQL | Its own `data-dir` |
+| Several servers | PostgreSQL, one shared schema | Its own `data-dir` per server |
+
+- SQLite supports one server. The database file lives in `data-dir`.
+- Several servers can share one PostgreSQL schema. All of them use the same
+  `storage` configuration. Each server needs its own `data-dir`; a file lock in
+  `data-dir` stops a second process from using it. With PostgreSQL, `data-dir`
+  holds only working directories and Terraform caches, so a server can start
+  with an empty one.
+- Saved plans and job logs live in the database, so every server reads the
+  same ones.
+- Webhooks can go to any server, for example through a load balancer. A
+  redelivered webhook can run again after the previous command finishes.
+- A pull request's commands can run on different servers. One execution claim
+  per pull request decides which server runs; a command sent to another server
+  meanwhile is refused with a comment. A server that runs apply on a plan made
+  elsewhere restores the plan from the database. `atlantis cancel`, PR
+  closure, unlock, and job log pages work from any server.
+- Every server runs log retention. The deletes are idempotent.
+- A checkout lives for one command. A server removes its copy of the pull's
+  working directory when a command takes ownership and again before the command
+  ends, while it still holds the claim. Startup leaves any checkouts in place
+  until the next claimed command or deferred PR cleanup. Any server can run
+  the next command with a clean checkout. Apply and policy checks restore the
+  [saved plan](#saved-plans) into it.
+
+The multi-server tests start two servers on one PostgreSQL database and cover
+competing commands on one pull request, sequential webhook redelivery,
+cancellation from the other server, PR closure while the other server runs a
+command, recovery after a server stops, and following a job's log from the
+other server.
+
+### Roll out
+
+1. Drain the legacy installation and keep its data. Durable storage starts
+   with an empty schema; locks, PR status, and plans are not imported.
+2. Start the servers with the same `storage` configuration and a fresh
+   `data-dir` each. Servers that start together against an empty or older schema
+   run each migration once; the others wait for up to 5 minutes.
+3. Point the VCS webhook at a load balancer in front of the servers, and
+   replan open pull requests before applying.
+
+To add a server, start it with the same configuration and a new `data-dir`.
+To remove one, stop it after it drains; a server shutting down finishes its
+running commands and keeps their claims alive until then. On Kubernetes, give
+each pod its own volume for `data-dir`, for example with a StatefulSet.
+
+Set [`terminationGracePeriodSeconds`](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#termination-of-pods)
+long enough for the longest expected command, including its workflow hooks, and
+allow time for shutdown. The Kubernetes default is 30 seconds.
+
+If a server stops without draining, its claims stay active until their
+heartbeat expires, up to 2 minutes after the server stopped. Another server then
+marks them uncertain, and the pull requests they cover need the
+[stopped-work recovery](#unfinished-execution-after-a-crash). A server
+restarted with the same `data-dir` gets a new instance ID, so it treats its
+earlier claims the same way.
+
+Roll between PostgreSQL releases only when they support running together on
+the same schema. If upgrading from a release that holds an advisory lock for
+the lifetime of one server to a release that allows multiple servers, drain
+and stop the old server before starting the new release. The schema changes
+are additive, but the two releases enforce different ownership rules.
+
+A server refuses to start against a schema newer than it supports. Keep a
+database backup taken before upgrading if you need to roll back.
 
 ### BoltDB deprecation
 
@@ -209,22 +286,39 @@ BoltDB locking (`--locking-db-type=boltdb`, the current default) is deprecated.
 - **Earliest removal:** no sooner than 2 minor releases and 60 days after durable
   storage graduates. Removal is a separate reviewed PR.
 
-Redis and `--enable-external-stores` are not deprecated yet. Their replacements,
-multi-instance PostgreSQL deployments and object storage for artifacts, are not
-part of this experiment.
+### Redis deprecation
+
+::: warning Deprecated
+Redis locking (`--locking-db-type=redis`) is deprecated.
+:::
+
+- **Why:** [ADR 0005](/contributing/adr/0005-use-durable-storage-with-one-data-model.md)
+  replaces Redis with one relational data model. This experiment covers what
+  Redis does for installs with several servers.
+- **Replacement:** the `durable-storage` experiment with `storage.database.type: postgres`.
+- **Migration:** follow [Enable](#enable) and [Roll out](#roll-out). Drain
+  commands on every server, start the servers on an empty PostgreSQL schema with a
+  fresh `data-dir` each, and replan open PRs. Redis locks and PR status are not
+  imported.
+- **Deprecated in:** the first release that includes this notice. From that
+  release, Atlantis logs a warning at startup when Redis is the locking backend.
+- **Earliest removal:** no sooner than 2 minor releases and 60 days after durable
+  storage graduates. Removal is a separate reviewed PR.
+
+`--enable-external-stores` is not deprecated yet. Its replacement, object
+storage for artifacts, is not part of this experiment yet.
 
 ### Behavior and limits
 
 - SQLite requires a 64-bit server and one Atlantis process on local or block-backed storage. NFS/EFS
   and multiple instances are unsupported. Kubernetes deployments must stop the old
   pod before starting its replacement, for example with `strategy: Recreate`.
-- PostgreSQL also allows one Atlantis process per schema. A session-level advisory
-  lock taken at startup enforces this: a second server fails to start until the
-  first stops. Use `strategy: Recreate` on Kubernetes as well. If the session that
-  holds the lock ends while the server runs, for example after a database
-  restart or a network failure, the server logs an error, refuses new commands
-  and stops refreshing claim heartbeats, so its claims expire and need the
-  stopped-work recovery below. Restart the server to take the lock again.
+- PostgreSQL also requires a 64-bit server. Several servers can share a schema;
+  see [Supported topologies](#supported-topologies). If a server loses its
+  database connection, its commands fail their next storage write and its claims
+  stop receiving heartbeats, so they expire and need the stopped-work recovery
+  below. A heartbeat that arrives after another server marked the claim
+  uncertain does not revive it.
 - VCS instances, repositories, PRs, projects, and jobs share foreign-key relationships.
   Locks and status are keyed by VCS instance, so same-named repositories on
   different instances never share them. Working directories and their in-process
@@ -232,7 +326,8 @@ part of this experiment.
 - Keep `data-dir` on persistent storage. With SQLite it holds the database;
   losing `atlantis.sqlite` loses locks, PR status, job history, job logs,
   execution claims, and saved plans. With PostgreSQL those records live in the
-  database, and `data-dir` keeps working directories. Plans,
+  database, and `data-dir` keeps the checkouts of running commands and
+  Terraform caches. Plans,
   logs, and workflow files can contain plaintext secrets. Restrict access to the directory, the
   database, and their backups and encrypt them at rest.
 - Every command, autoplan, unlock, and API call holds an execution claim on its
@@ -251,10 +346,13 @@ part of this experiment.
   for shutdown. A sweep marks an active claim whose heartbeat is older than
   2 minutes uncertain and closes its open logs as interrupted. An expired claim is
   never transferred to another command; it needs the stopped-work recovery below.
-  The server lock (the SQLite file lock or the PostgreSQL advisory lock) already
-  makes every earlier claim uncertain at startup, so the sweep only finds claims
-  whose own refresh stopped. These
-  intervals are fixed and not configurable.
+  With SQLite, the data directory lock proves the earlier server exited, so
+  startup makes every earlier claim uncertain and the sweep only finds claims
+  whose own refresh stopped. With PostgreSQL, each server resumes refreshing its
+  own claims when the database is reachable. On startup or after a heartbeat
+  interruption, it waits 2 minutes before sweeping so the other servers can
+  refresh. Heartbeat database calls have deadlines so a stalled call can be
+  retried. These intervals are fixed and not configurable.
 - `atlantis cancel` skips pre- and post-workflow hooks so it can run while
   another command owns the checkout.
 - Close cleanup requires the PR's execution claim. If a command owns the claim,
@@ -279,6 +377,8 @@ part of this experiment.
 `atlantis unlock` clears plans and project reservations only after acquiring
 execution ownership. It refuses active work. After a restart, unfinished claims
 are uncertain: Atlantis cannot prove that Terraform or workflow children stopped.
+With PostgreSQL, the claims of a server that stopped become uncertain once their
+heartbeat expires, and recovery can run from any server.
 
 Independently verify that those processes have stopped, including remote work
 started by custom steps, then have an authorized operator comment:
@@ -329,10 +429,10 @@ history or migrate existing plans.
 
 ### Disable, upgrade, and roll back
 
-Stop Atlantis before backing up the database. For SQLite, include WAL sidecars or
-use a consistent SQLite backup. For PostgreSQL, back up the schema with `pg_dump`
-or a snapshot of the database. A dump restores only into PostgreSQL; there is no
-conversion between SQLite and PostgreSQL.
+Stop every Atlantis server before backing up the database. For SQLite, include
+WAL sidecars or use a consistent SQLite backup. For PostgreSQL, back up the
+schema with `pg_dump` or a snapshot of the database. A dump restores only into
+PostgreSQL; there is no conversion between SQLite and PostgreSQL.
 
 If an earlier experimental build already applied a different migration
 `00003`, back up its database and start with a fresh data directory, and with
@@ -349,9 +449,9 @@ does not migrate state.
 ### Durable storage graduation checklist
 
 - [ ] Validate locks, status, jobs, claims, logs, and saved plans against supported SQLite and PostgreSQL versions. Initial evidence: the `server/core/sqlstore` tests run against SQLite and, when `ATLANTIS_TEST_POSTGRES_DSN` is set, PostgreSQL 17. They cover persistence, concurrency, row locking under `READ COMMITTED`, ownership, constraints, and transaction rollback. `server/jobs/service_test.go` covers job recording and history preservation for uncertain executions.
-- [ ] Test competing commands, duplicate webhooks, cancellation, PR close, and instance failure before supporting multiple instances.
+- [ ] Test competing commands, duplicate webhooks, cancellation, PR close, and instance failure before supporting multiple instances. Initial evidence: with `ATLANTIS_TEST_POSTGRES_DSN` set, `server/controllers/events/durable_multiinstance_e2e_test.go` and `durable_log_viewer_e2e_test.go` cover cross-instance ownership, sequential redelivery, cancellation, PR closure, and server failure. The `server/core/sqlstore` tests cover concurrent startup migrations.
 - [ ] Verify job logs, log retention, and restoring pending plans across restarts and PR cleanup.
 - [ ] Test backup, upgrade, clean cutover, and rollback procedures for released schemas.
 - [ ] Review stable configuration and document remaining operational limits.
 
-Graduation, changing defaults, and removing BoltDB are separate reviewed changes. The experiment implements only the single-instance part of ADR 0005 and is not ready for production use. Track remaining work in [#7031](https://github.com/runatlantis/atlantis/issues/7031).
+Graduation, changing defaults, and removing BoltDB and Redis are separate reviewed changes. The experiment does not yet store artifacts in object storage and is not ready for production use. Track remaining work in [#7031](https://github.com/runatlantis/atlantis/issues/7031).

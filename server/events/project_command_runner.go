@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
@@ -360,6 +361,7 @@ func errorWithStepOutput(err error, outputs []string) error {
 
 // DefaultProjectCommandRunner implements ProjectCommandRunner.
 type DefaultProjectCommandRunner struct {
+	ChildEnv                  execenv.Filter
 	VcsClient                 vcs.Client
 	Locker                    ProjectLocker
 	LockURLGenerator          LockURLGenerator
@@ -961,7 +963,7 @@ func (p *DefaultProjectCommandRunner) doPlan(ctx command.ProjectContext) (*model
 	unlockGit := p.WorkingDir.GitReadLock(ctx.Pull.BaseRepo, ctx.Pull, ctx.Workspace)
 	defer unlockGit()
 	if durable && ctx.Pull.Num > 0 && workingDirUsesMergeCheckout(p.WorkingDir) {
-		ctx.PlanBaseCommit, err = checkedOutCommit(repoDir, "HEAD^1")
+		ctx.PlanBaseCommit, err = checkedOutCommit(repoDir, "HEAD^1", p.ChildEnv)
 		if err != nil {
 			if unlockErr := lockAttempt.UnlockFn(); unlockErr != nil {
 				ctx.Log.Err("error unlocking state after plan error: %v", unlockErr)
@@ -987,7 +989,7 @@ func (p *DefaultProjectCommandRunner) doPlan(ctx command.ProjectContext) (*model
 	}
 
 	// A workflow that writes no plan file still saves $ARTIFACTS_DIR and the
-	// plan's base commit, so a bare apply finds the project.
+	// plan's base commit, so another server can run its apply.
 	if durable {
 		ctx.BuiltInPlan = hasAtlantisManagedPlanStep(ctx.Steps)
 		err = p.DurablePlans.Save(ctx, runtime.GetPlanFilePath(ctx, projAbsPath), planHash)
@@ -1156,7 +1158,7 @@ func (p *DefaultProjectCommandRunner) doApply(ctx command.ProjectContext) (apply
 		}
 	}
 
-	if err := ValidateNonPRAPIRefUnchanged(ctx, repoDir); err != nil {
+	if err := ValidateNonPRAPIRefUnchanged(ctx, repoDir, p.ChildEnv...); err != nil {
 		return "", "", "", err
 	}
 
@@ -1165,7 +1167,7 @@ func (p *DefaultProjectCommandRunner) doApply(ctx command.ProjectContext) (apply
 	}
 	outputs, err := p.runSteps(ctx.Steps, ctx, absPath)
 	if err == nil {
-		err = ValidateNonPRAPIRefUnchanged(ctx, repoDir)
+		err = ValidateNonPRAPIRefUnchanged(ctx, repoDir, p.ChildEnv...)
 	}
 	if err == nil {
 		if validator, ok := p.ApplyPlanValidator.(ApplyCommandStartValidator); ok {
@@ -1455,7 +1457,7 @@ func (p *DefaultProjectCommandRunner) runStepsLocked(steps []valid.Step, ctx com
 		case "policy_check":
 			out, err = p.PolicyCheckStepRunner.Run(ctx, step.ExtraArgs, absPath, envs)
 		case "apply":
-			if err = ValidateNonPRAPIRefUnchanged(ctx, absPath); err != nil {
+			if err = ValidateNonPRAPIRefUnchanged(ctx, absPath, p.ChildEnv...); err != nil {
 				return outputs, err
 			}
 			if ctx.CommandName == command.Apply && p.ApplyPlanValidator != nil {

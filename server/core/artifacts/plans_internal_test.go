@@ -121,12 +121,21 @@ func TestRestorePlanRejectsInvalidPlanBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestRestorePlanRefusesLinkedArtifactDirectory(t *testing.T) {
+// A repository can commit a symlink at the artifact path, and every durable
+// command starts from a new checkout.
+func TestRestorePlanReplacesLinkedArtifactDirectory(t *testing.T) {
 	target := t.TempDir()
+	Ok(t, os.WriteFile(filepath.Join(target, "sentinel"), []byte("keep"), 0600))
 	dir := filepath.Join(t.TempDir(), ".atlantis-default")
 	Ok(t, os.Symlink(target, dir))
 	ctx := command.ProjectContext{ArtifactsDir: dir}
-	ErrContains(t, "invalid artifact directory", RestorePlan(ctx, &PlanArtifact{}, filepath.Join(dir, "default.tfplan")))
+	Ok(t, RestorePlan(ctx, nil, filepath.Join(dir, "default.tfplan")))
+	info, err := os.Lstat(dir)
+	Ok(t, err)
+	Assert(t, info.IsDir(), "restore kept the symlink")
+	entries, err := os.ReadDir(target)
+	Ok(t, err)
+	Equals(t, 1, len(entries))
 }
 
 func TestPlanServiceRejectsLinkedPlan(t *testing.T) {

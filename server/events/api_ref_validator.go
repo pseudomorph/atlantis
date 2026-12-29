@@ -8,17 +8,18 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 )
 
 // ValidateNonPRAPIRefUnchanged fails closed if a synthetic non-PR API apply was
 // planned against a mutable branch ref that has advanced since setup.
-func ValidateNonPRAPIRefUnchanged(ctx command.ProjectContext, repoDir string) error {
+func ValidateNonPRAPIRefUnchanged(ctx command.ProjectContext, repoDir string, excludedEnv ...string) error {
 	if !ctx.API || ctx.Pull.Num > 0 || repoDir == "" {
 		return nil
 	}
-	gitMetadata, err := hasGitMetadata(repoDir)
+	gitMetadata, err := hasGitMetadata(repoDir, excludedEnv)
 	if err != nil {
 		return err
 	}
@@ -29,7 +30,7 @@ func ValidateNonPRAPIRefUnchanged(ctx command.ProjectContext, repoDir string) er
 	if headRef == "" || isImmutableAPICommitRef(headRef) {
 		return nil
 	}
-	resolved, err := resolveMutableAPIRef(repoDir, headRef)
+	resolved, err := resolveMutableAPIRef(repoDir, headRef, excludedEnv)
 	if err != nil {
 		return err
 	}
@@ -39,9 +40,10 @@ func ValidateNonPRAPIRefUnchanged(ctx command.ProjectContext, repoDir string) er
 	return nil
 }
 
-func hasGitMetadata(repoDir string) (bool, error) {
+func hasGitMetadata(repoDir string, childEnv execenv.Filter) (bool, error) {
 	cmd := exec.Command("git", "rev-parse", "--git-dir")
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err == nil {
 		return strings.TrimSpace(string(output)) != "", nil
@@ -52,7 +54,7 @@ func hasGitMetadata(repoDir string) (bool, error) {
 	return false, fmt.Errorf("checking API checkout git metadata: %s: %w", strings.TrimSpace(string(output)), err)
 }
 
-func resolveMutableAPIRef(repoDir, ref string) (string, error) {
+func resolveMutableAPIRef(repoDir, ref string, childEnv execenv.Filter) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if tagName, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
 		if _, ok := models.CheckedBaseBranchRef(tagName); !ok {
@@ -62,10 +64,11 @@ func resolveMutableAPIRef(repoDir, ref string) (string, error) {
 		fetchRef := fmt.Sprintf("+%s:%s", remoteRef, remoteRef)
 		cmd := exec.Command("git", "fetch", "origin", "--", fetchRef) //nolint:gosec // fetchRef is built from a refs/tags ref checked for unsafe forms.
 		cmd.Dir = repoDir
+		childEnv.Set(cmd)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("resolving API ref %q: %s: %w", ref, strings.TrimSpace(string(output)), err)
 		}
-		return checkedOutCommit(repoDir, remoteRef+"^{commit}")
+		return checkedOutCommit(repoDir, remoteRef+"^{commit}", childEnv)
 	}
 
 	branchRef, ok := models.CheckedBaseBranchRef(ref)
@@ -76,15 +79,17 @@ func resolveMutableAPIRef(repoDir, ref string) (string, error) {
 	fetchRef := fmt.Sprintf("+refs/heads/%s:%s", branchRef, remoteRef)
 	cmd := exec.Command("git", "fetch", "origin", "--", fetchRef) //nolint:gosec // fetchRef is built from a validated branch ref.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("resolving API ref %q: %s: %w", ref, strings.TrimSpace(string(output)), err)
 	}
-	return checkedOutCommit(repoDir, remoteRef)
+	return checkedOutCommit(repoDir, remoteRef, childEnv)
 }
 
-func checkedOutCommit(repoDir string, ref string) (string, error) {
+func checkedOutCommit(repoDir string, ref string, childEnv execenv.Filter) (string, error) {
 	cmd := exec.Command("git", "rev-parse", ref) //nolint:gosec // ref is either a local git ref built by Atlantis or a constant.
 	cmd.Dir = repoDir
+	childEnv.Set(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("resolving git ref %q: %s: %w", ref, strings.TrimSpace(string(output)), err)
