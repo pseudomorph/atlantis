@@ -57,7 +57,9 @@ storage:
 ```
 
 `storage.database.type` accepts `sqlite` or `postgres`. Both require a 64-bit
-server, and both allow exactly one Atlantis process per database.
+server. SQLite allows one Atlantis process. Several servers can share one
+PostgreSQL schema, each with its own `data-dir`; see
+[Supported topologies](experiments.md#supported-topologies).
 
 With `sqlite`, the database is `atlantis.sqlite` under `data-dir`. Keep `data-dir`
 on persistent storage: losing it loses locks, PR status, job history, job logs,
@@ -69,7 +71,8 @@ working directories. The connection string is never written in the config file.
 Set exactly one of:
 
 - `connection_string_env`: the name of an environment variable that holds the
-  connection string.
+  connection string. Atlantis omits this variable from the environments of
+  Terraform and other commands it launches.
 - `connection_string_file`: the path of a file whose contents are the
   connection string, for example a mounted Kubernetes secret. Surrounding
   whitespace is ignored.
@@ -88,11 +91,10 @@ ATLANTIS_STORAGE_DATABASE_URL="postgres://atlantis:<password>@db.example:5432/at
 The connection string uses the libpq URL or keyword/value format. Its
 `search_path` selects the schema, which must already exist; the default is
 `public`. Atlantis runs its migrations in that schema at startup, so the role
-needs permission to create tables there. At startup Atlantis takes a
-session-level PostgreSQL advisory lock for the schema and holds it on a
-dedicated connection. A second server against the same schema fails to start
-with an `already in use by another server` error. Multiple instances and
-high availability are unsupported.
+needs permission to create tables there. Migrations run under a PostgreSQL
+advisory lock for the schema, so when several servers start together one
+migrates and the others wait. A second server that uses the same `data-dir`
+fails to start with an `already in use by another server` error.
 
 `storage.retention.logs` is a positive Go duration that defaults to `168h`. It
 counts from the PR's close cleanup, or from completion for API calls without a
@@ -1300,10 +1302,12 @@ ATLANTIS_LOCKING_DB_TYPE="<boltdb|redis>"
 The locking database type to use for storing plan and apply locks. Defaults to `boltdb`.
 
 ::: warning Deprecated
-`boltdb` is deprecated. Single-instance installs should move to the
-[durable storage](experiments.md#durable-storage) experiment with SQLite. See the
-[BoltDB deprecation notice](experiments.md#boltdb-deprecation) for the timeline and
-migration steps. `redis` is not deprecated.
+`boltdb` and `redis` are deprecated. Single-instance installs should move to the
+[durable storage](experiments.md#durable-storage) experiment with SQLite, and
+installs with several servers to durable storage with PostgreSQL. See the
+[BoltDB deprecation notice](experiments.md#boltdb-deprecation) and the
+[Redis deprecation notice](experiments.md#redis-deprecation) for the timeline and
+migration steps.
 :::
 
 Notes:

@@ -739,7 +739,8 @@ Previously, `output: hide` only hid a `run` step's output when the command succe
       directory containing `$PLANFILE`. Put files needed by policy checks or
       apply here during plan, for example `cp lambda.zip "$ARTIFACTS_DIR/"`.
       Atlantis saves this directory after every successful plan, with or
-      without a `$PLANFILE`.
+      without a `$PLANFILE`. The rest of the checkout is deleted when the
+      command ends.
       Atlantis reserves `.atlantis-<name>/` under the project directory, where
       `<name>` is the plan filename without `.tfplan`. Each replan clears it.
       Atlantis archives regular files and directories only. The archive and

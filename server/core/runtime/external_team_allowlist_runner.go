@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/runatlantis/atlantis/server/core/execenv"
 	"github.com/runatlantis/atlantis/server/events/models"
 )
 
@@ -19,7 +20,9 @@ type ExternalTeamAllowlistRunner interface {
 	Run(ctx models.TeamAllowlistCheckerContext, shell string, args []string) (string, error)
 }
 
-type DefaultExternalTeamAllowlistRunner struct{}
+type DefaultExternalTeamAllowlistRunner struct {
+	ChildEnv execenv.Filter
+}
 
 func (r DefaultExternalTeamAllowlistRunner) Run(ctx models.TeamAllowlistCheckerContext, shell string, args []string) (string, error) {
 	cmd := exec.CommandContext(context.TODO(), shell, args...) // #nosec
@@ -48,7 +51,7 @@ func (r DefaultExternalTeamAllowlistRunner) Run(ctx models.TeamAllowlistCheckerC
 	for key, val := range customEnvVars {
 		finalEnvVars = append(finalEnvVars, fmt.Sprintf("%s=%s", key, val))
 	}
-	cmd.Env = finalEnvVars
+	cmd.Env = r.ChildEnv.Apply(finalEnvVars)
 	out, err := cmd.CombinedOutput()
 
 	if err != nil {

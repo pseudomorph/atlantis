@@ -63,13 +63,8 @@ func RestorePlan(ctx command.ProjectContext, artifact *PlanArtifact, planPath st
 	if ctx.ArtifactsDir == "" || dir != ctx.ArtifactsDir {
 		return errors.New("unexpected plan directory")
 	}
-	info, err := os.Lstat(dir)
-	if err == nil && !info.IsDir() {
-		return errors.New("invalid artifact directory")
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
+	// A new checkout can hold a committed file or symlink at this path.
+	// RemoveAll deletes a symlink without following it.
 	if artifact == nil {
 		if err := os.RemoveAll(dir); err != nil {
 			return err
