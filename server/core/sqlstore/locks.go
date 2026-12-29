@@ -34,6 +34,10 @@ func (s *Store) TryLock(want models.ProjectLock) (bool, models.ProjectLock, erro
 	var acquired bool
 	var actual models.ProjectLock
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		p, err := savePull(tx, want.Pull)
+		if err != nil {
+			return err
+		}
 		if err := s.guard(tx, want.Pull); err != nil {
 			return err
 		}
@@ -44,10 +48,6 @@ func (s *Store) TryLock(want models.ProjectLock) (bool, models.ProjectLock, erro
 		if len(rows) != 0 {
 			actual = rows[0]
 			return nil
-		}
-		p, err := savePull(tx, want.Pull)
-		if err != nil {
-			return err
 		}
 		project, err := saveProject(tx, p.RepositoryID, want.Project.Path, want.Project.ProjectName, want.Workspace)
 		if err != nil {
