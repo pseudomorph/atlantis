@@ -18,7 +18,7 @@ func (s *Store) StartJob(want models.Job) error {
 	if want.Kind == "" {
 		want.Kind = models.CommandJob
 	}
-	if want.Kind != models.CommandJob {
+	if want.Kind != models.CommandJob && want.Kind != models.WorkflowHookJob {
 		return fmt.Errorf("invalid job kind")
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
@@ -26,9 +26,14 @@ func (s *Store) StartJob(want models.Job) error {
 		if err != nil {
 			return err
 		}
-		project, err := saveProject(tx, p.RepositoryID, want.Project.Path, want.Project.ProjectName, want.Workspace)
-		if err != nil {
-			return err
+		// Workflow hooks run before projects are known.
+		var projectID *string
+		if want.Kind == models.CommandJob {
+			project, err := saveProject(tx, p.RepositoryID, want.Project.Path, want.Project.ProjectName, want.Workspace)
+			if err != nil {
+				return err
+			}
+			projectID = &project.ID
 		}
 		if err := s.guard(tx, want.Pull); err != nil {
 			return err
@@ -50,14 +55,14 @@ func (s *Store) StartJob(want models.Job) error {
 				return err
 			}
 		}
-		row := job{Kind: want.Kind, ExecutionID: want.Pull.ExecutionID(), ID: want.ID, RepositoryID: p.RepositoryID, PullID: p.ID, ProjectID: &project.ID, Command: want.Command, SubCommand: want.SubCommand,
+		row := job{Kind: want.Kind, ExecutionID: want.Pull.ExecutionID(), ID: want.ID, RepositoryID: p.RepositoryID, PullID: p.ID, ProjectID: projectID, Command: want.Command, SubCommand: want.SubCommand,
 			Arguments: want.Arguments, Steps: want.Steps, Issuer: want.Issuer.Username, IssuerTeams: want.Issuer.Teams, Trigger: want.Trigger, Revision: want.Revision,
 			State: "running", Private: want.Private, StartedAt: startedAt}
-		if want.Command == "apply" || want.Command == "policy_check" {
+		if projectID != nil && (want.Command == "apply" || want.Command == "policy_check") {
 			var producer string
 			err := tx.Table("plan_artifacts AS a").Select("a.job_id").
 				Joins("JOIN jobs AS j ON j.id = a.job_id").
-				Where("a.pull_id = ? AND a.project_id = ? AND a.revision = ? AND a.base_branch = ? AND j.state = ?", p.ID, project.ID, want.Pull.HeadCommit, want.Pull.BaseBranch, "succeeded").
+				Where("a.pull_id = ? AND a.project_id = ? AND a.revision = ? AND a.base_branch = ? AND j.state = ?", p.ID, *projectID, want.Pull.HeadCommit, want.Pull.BaseBranch, "succeeded").
 				Scan(&producer).Error
 			if err != nil {
 				return err
@@ -69,7 +74,7 @@ func (s *Store) StartJob(want models.Job) error {
 		if err := tx.Create(&row).Error; err != nil {
 			return fmt.Errorf("creating job: %w", err)
 		}
-		return nil
+		return tx.Create(&logStream{LogStream: models.LogStream{JobID: row.ID}}).Error
 	})
 }
 
@@ -97,7 +102,10 @@ func (s *Store) FinishJob(id, executionID, state, message string) error {
 		if result.RowsAffected == 0 {
 			return fmt.Errorf("job %q is no longer running", id)
 		}
-		return nil
+		if err := sealLog(tx, id, now, false); err != nil {
+			return err
+		}
+		return anchorFinishedLog(tx, row, now)
 	})
 }
 
@@ -136,4 +144,38 @@ func (s *Store) Job(id string) (*models.Job, error) {
 		return nil, nil
 	}
 	return &result, err
+}
+
+// OpenPullJobs lists visible jobs on open PRs, including hooks without a project.
+func (s *Store) OpenPullJobs() ([]models.JobSummary, error) {
+	var jobs []models.JobSummary
+	err := s.db.Table("jobs").
+		Select(`jobs.id, jobs.command, jobs.started_at, pulls.number AS pull_number,
+			repositories.full_name AS repo_full_name,
+			COALESCE(projects.name, '') AS project_name,
+			COALESCE(projects.directory, '') AS path,
+			COALESCE(projects.workspace, '') AS workspace`).
+		Joins("JOIN pulls ON pulls.id = jobs.pull_id").
+		Joins("JOIN repositories ON repositories.id = jobs.repository_id").
+		Joins("LEFT JOIN projects ON projects.id = jobs.project_id").
+		Where("jobs.private = ? AND pulls.closed_at IS NULL AND pulls.number > 0", false).
+		Order("jobs.started_at DESC, jobs.id").
+		Scan(&jobs).Error
+	return jobs, err
+}
+
+// runningJob returns a running job after locking its execution claim, so the
+// job cannot finish before the caller's transaction commits.
+func (s *Store) runningJob(tx *gorm.DB, id string) (job, error) {
+	var found job
+	if err := tx.Where("id = ? AND state = ?", id, "running").Take(&found).Error; err != nil {
+		return found, err
+	}
+	claim, err := lockClaim(tx, found.PullID)
+	if err := checkExecutionClaim(claim, found.ExecutionID, err); err != nil {
+		return found, err
+	}
+	var row job
+	err = tx.Where("id = ? AND state = ?", id, "running").Take(&row).Error
+	return row, err
 }
