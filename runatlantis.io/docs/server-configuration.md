@@ -52,13 +52,19 @@ data-dir: /var/lib/atlantis-durable
 storage:
   database:
     type: sqlite
+  retention:
+    logs: 168h
 ```
 
 `storage.database.type` currently accepts only `sqlite`, stored in `atlantis.sqlite`
 under `data-dir`. Keep `data-dir` on persistent storage: losing it loses locks,
-PR status, job history, execution claims, and saved plans. Run one Atlantis 64-bit process on local or block-backed storage;
+PR status, job history, job logs, execution claims, and saved plans. Run one Atlantis 64-bit process on local or block-backed storage;
 network filesystems such as NFS/EFS are unsupported. PostgreSQL and shared
 operation are deferred.
+
+`storage.retention.logs` is a positive Go duration that defaults to `168h`. It
+counts from the PR's close cleanup, or from completion for API calls without a
+PR.
 
 Unknown storage keys and conflicting backend settings reject startup. Do not
 combine `storage` with `locking-db-type`, `share-plan-dir`, or

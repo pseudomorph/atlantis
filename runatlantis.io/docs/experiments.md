@@ -107,15 +107,15 @@ See the [feature lifecycle ADR](/contributing/adr/0004-govern-feature-lifecycles
 
 ::: warning Incomplete implementation
 This experiment implements the first SQLite portion of ADR 0005: project locks,
-global command locks, PR status, job history, execution claims, cancellation,
-and saved plans. Logs, PostgreSQL, and multi-instance operation are not
-durable yet.
+global command locks, PR status, job history, job logs, execution claims,
+cancellation, and saved plans. PostgreSQL and multi-instance operation are not
+implemented yet.
 Use it only for development and testing.
 :::
 
 SQLite uses versioned Goose SQL migrations and works in CGO-disabled builds.
 The database owns project locks, global command locks, PR status, job records,
-execution claims, cancellation requests, and saved plans.
+job logs, execution claims, cancellation requests, and saved plans.
 
 ### Saved plans
 
@@ -145,6 +145,22 @@ With automerge, Atlantis merges only after every affected project with
 autoplan enabled has applied at the current PR head. If it can't determine the
 affected projects, it leaves the PR open. BoltDB and Redis retain their
 existing automerge behavior.
+
+### Job logs
+
+Project commands and workflow hooks write their output to SQLite while they
+run. Output is flushed every 200 ms, at 64 KiB, and before the job completes.
+The job page reads from the database, so it shows the output after a restart.
+A crash can lose output that was still in the flush buffer. A failed log write
+fails the job.
+
+A server restart or an `atlantis unlock --confirm-stopped` recovery closes the
+logs of unfinished jobs at their last saved byte and marks them interrupted.
+
+Logs of an open PR are kept. Atlantis deletes them
+[`storage.retention.logs`](server-configuration.md#durable-storage-configuration)
+after the PR's close cleanup runs, or after completion for API calls without a
+PR. The home page lists jobs for PRs whose close cleanup has not run.
 
 ### Enable
 
@@ -199,14 +215,14 @@ of this experiment.
   different instances never share them. Working directories and their in-process
   locks include the VCS instance to prevent same-named repo collisions.
 - Keep `data-dir` on persistent storage. Losing `atlantis.sqlite` loses locks,
-  PR status, job history, execution claims, and saved plans. Plans and workflow
-  files can contain plaintext secrets. Restrict access to the directory and
+  PR status, job history, job logs, execution claims, and saved plans. Plans,
+  logs, and workflow files can contain plaintext secrets. Restrict access to the directory and
   its backups and encrypt both at rest.
 - Every command, autoplan, unlock, and API call holds an execution claim on its
   PR or API invocation for its whole run, including hooks and publication. Each
-  project command records a job with its issuer, trigger, revision, arguments,
-  workflow step names, outcome, and timestamps. Step commands and environment
-  values are not stored.
+  project command and workflow hook records a job with its issuer, trigger,
+  revision, arguments, workflow step names, outcome, timestamps, and output.
+  Step commands and environment values are not stored.
 - `atlantis cancel` prevents queued jobs from starting; running jobs continue to
   completion while their execution claim remains held. Active-process interruption
   is deferred. After a crash, prior claims become uncertain and block new commands
@@ -254,7 +270,7 @@ Recovery marks unfinished jobs interrupted and acquires recovery ownership in
 one transaction. The server logs the attesting actor. After the pre-workflow
 hooks, unlock invalidates unapplied plan status, removes saved plan files and
 releases project reservations. This also discards plans when project locking is disabled.
-Job history remains available. A failed recovery write rolls back, and uncertain
+Job history and logs remain available. A failed recovery write rolls back, and uncertain
 work never permits automatic retry. If apply
 may have changed infrastructure, inspect its outcome and create a fresh plan. Do
 not retry the old saved plan.
@@ -306,7 +322,7 @@ does not migrate state.
 
 - [ ] Validate locks, status, jobs, and claims against supported SQLite and PostgreSQL versions. Initial evidence: `server/core/sqlstore/store_test.go` and `store_internal_test.go` cover persistence, concurrency, ownership, constraints, and transaction rollback. `server/jobs/service_test.go` covers job recording and history preservation for uncertain executions.
 - [ ] Test competing commands, duplicate webhooks, cancellation, PR close, and instance failure before supporting multiple instances.
-- [ ] Verify restoring pending plans across restarts and PR cleanup.
+- [ ] Verify job logs, log retention, and restoring pending plans across restarts and PR cleanup.
 - [ ] Test backup, upgrade, clean cutover, and rollback procedures for released schemas.
 - [ ] Review stable configuration and document remaining operational limits.
 
