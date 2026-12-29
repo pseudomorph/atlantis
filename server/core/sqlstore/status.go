@@ -100,6 +100,10 @@ func (s *Store) UpdateProjectStatus(p models.PullRequest, workspace, directory s
 func (s *Store) UpdatePullWithResults(p models.PullRequest, results []command.ProjectResult) (models.PullStatus, error) {
 	var next models.PullStatus
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		row, err := savePull(tx, p)
+		if err != nil {
+			return err
+		}
 		if err := s.guard(tx, p); err != nil {
 			return err
 		}
@@ -108,10 +112,6 @@ func (s *Store) UpdatePullWithResults(p models.PullRequest, results []command.Pr
 			return err
 		}
 		next = mergeStatus(prior, p, results)
-		row, err := savePull(tx, p)
-		if err != nil {
-			return err
-		}
 		// A plan from another commit cannot be applied. Dropping it here keeps
 		// saved plans consistent with the status reset in mergeStatus.
 		if err := discardSupersededPlans(tx, pullIDs(tx, p.BaseRepo, p.Num), p); err != nil {

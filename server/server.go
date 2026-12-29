@@ -570,7 +570,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	case "durable":
 		logger.Warn("using experimental durable storage")
 		var store *sqlstore.Store
-		store, err = sqlstore.OpenServer(userConfig.DataDir)
+		store, err = openDurableStore(userConfig.Storage.Database, userConfig.DataDir)
 		if err != nil {
 			return nil, err
 		}
@@ -1491,12 +1491,27 @@ func runEvery(ctx context.Context, interval time.Duration, fn func()) {
 	}
 }
 
-// heartbeatClaims refreshes the claims this server instance holds, then marks
-// claims whose heartbeat has expired uncertain. With SQLite the process lock
-// already made earlier claims uncertain at startup, so the sweep only finds
-// claims whose own refresh stopped.
+// openDurableStore opens the configured durable-storage database.
+func openDurableStore(config StorageDatabaseConfig, dataDir string) (*sqlstore.Store, error) {
+	if config.Type != "postgres" {
+		return sqlstore.OpenServer(dataDir)
+	}
+	connString, err := config.ConnectionString()
+	if err != nil {
+		return nil, err
+	}
+	return sqlstore.OpenPostgresServer(connString, dataDir)
+}
+
+// heartbeatClaims checks the server lock, refreshes the claims this server
+// instance holds, then marks claims whose heartbeat has expired uncertain. The
+// server lock already made earlier claims uncertain at startup, so the sweep
+// only finds claims whose own refresh stopped. After the PostgreSQL server lock
+// is lost the refresh stops, so this server's claims expire.
 func heartbeatClaims(store *sqlstore.Store, logger logging.SimpleLogging) {
-	if _, err := store.RefreshClaimHeartbeats(); err != nil {
+	if err := store.VerifyServerLock(); err != nil {
+		logger.Err("verifying durable storage server lock: %v", err)
+	} else if _, err := store.RefreshClaimHeartbeats(); err != nil {
 		logger.Err("refreshing execution claim heartbeats: %v", err)
 	}
 	expired, err := store.ExpireClaims()
