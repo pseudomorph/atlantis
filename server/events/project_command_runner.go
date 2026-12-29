@@ -1069,8 +1069,7 @@ func (p *DefaultProjectCommandRunner) doApply(ctx command.ProjectContext) (apply
 	durable := p.DurablePlans != nil
 	if durable {
 		ctx.ArtifactsDir = runtime.ArtifactDir(absPath, ctx.Workspace, ctx.ProjectName)
-		project := models.NewProject(ctx.Pull.BaseRepo.FullName, ctx.RepoRelDir, ctx.ProjectName)
-		artifact, err = p.DurablePlans.Records.PlanArtifact(ctx.Pull, project, ctx.Workspace)
+		artifact, err = p.DurablePlans.Load(ctx)
 		if err != nil {
 			return "", "", "", err
 		}

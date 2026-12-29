@@ -108,8 +108,8 @@ See the [feature lifecycle ADR](/contributing/adr/0004-govern-feature-lifecycles
 ::: warning Incomplete implementation
 This experiment implements ADR 0005 on SQLite for one server and on PostgreSQL
 for one or more servers: project locks, global command locks, PR status, job
-history, job logs, execution claims, cancellation, and saved plans. Plans and
-logs are stored in the database; object storage is not available yet.
+history, job logs, execution claims, cancellation, and saved plans. Plan
+archives can live in the database, a directory, or an S3-compatible bucket.
 Use it only for development and testing.
 :::
 
@@ -153,6 +153,31 @@ With automerge, Atlantis merges only after every affected project with
 autoplan enabled has applied at the current PR head. If it can't determine the
 affected projects, it leaves the PR open. BoltDB and Redis retain their
 existing automerge behavior.
+
+### Plan archive storage
+
+By default the ZIP is a column in the database. To keep it elsewhere, set
+[`storage.artifacts.type`](server-configuration.md#durable-storage-configuration)
+to `directory` or `s3`. The database row still holds the plan's metadata and
+hashes, plus the key of its archive. Job logs always stay in the database.
+
+- **Write:** Atlantis writes the archive first and the row second. A failed
+  write fails the plan. If the row write fails, Atlantis deletes the archive.
+- **Read:** apply downloads the archive named by the row and checks it against
+  the recorded hashes. A missing or changed archive fails apply; run
+  `atlantis plan` again.
+- **Cleanup:** replans, applies, unlocks, and PR closure delete rows. Every
+  10 minutes each server lists the store and deletes archives that no row
+  names and that are more than 1 hour old. This also removes archives left by
+  a crash between the two writes.
+- **Changing the type:** existing plans stay where they were saved. Plans in
+  the database remain usable. Plans in a store that is no longer configured
+  fail apply and need a new plan.
+
+Atlantis only lists and deletes `plans/*.zip` under the configured directory
+or bucket prefix. Give each installation its own directory or prefix. With S3,
+credentials come from the AWS SDK default chain, and the role needs
+`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket`.
 
 ### Job logs
 
@@ -199,11 +224,11 @@ stop startup.
 
 ### Supported topologies
 
-| Topology | Database | Data directory |
-| --- | --- | --- |
-| One server | SQLite | Local or block-backed disk |
-| One server | PostgreSQL | Its own `data-dir` |
-| Several servers | PostgreSQL, one shared schema | Its own `data-dir` per server |
+| Topology | Database | Plan archives | Data directory |
+| --- | --- | --- | --- |
+| One server | SQLite | `database`, `directory`, or `s3` | Local or block-backed disk |
+| One server | PostgreSQL | `database`, `directory`, or `s3` | Its own `data-dir` |
+| Several servers | PostgreSQL, one shared schema | `database`, `s3`, or a `directory` on a shared disk | Its own `data-dir` per server |
 
 - SQLite supports one server. The database file lives in `data-dir`.
 - Several servers can share one PostgreSQL schema. All of them use the same
@@ -211,14 +236,15 @@ stop startup.
   `data-dir` stops a second process from using it. With PostgreSQL, `data-dir`
   holds only working directories and Terraform caches, so a server can start
   with an empty one.
-- Saved plans and job logs live in the database, so every server reads the
-  same ones.
+- Job logs live in the database, so every server reads the same ones. Plan
+  archives must be readable by every server: use `database`, `s3`, or a
+  `directory` that every server mounts at the same path.
 - Webhooks can go to any server, for example through a load balancer. A
   redelivered webhook can run again after the previous command finishes.
 - A pull request's commands can run on different servers. One execution claim
   per pull request decides which server runs; a command sent to another server
   meanwhile is refused with a comment. A server that runs apply on a plan made
-  elsewhere restores the plan from the database. `atlantis cancel`, PR
+  elsewhere restores the saved plan. `atlantis cancel`, PR
   closure, unlock, and job log pages work from any server.
 - Every server runs log retention. The deletes are idempotent.
 - A checkout lives for one command. A server removes its copy of the pull's
@@ -305,8 +331,30 @@ Redis locking (`--locking-db-type=redis`) is deprecated.
 - **Earliest removal:** no sooner than 2 minor releases and 60 days after durable
   storage graduates. Removal is a separate reviewed PR.
 
-`--enable-external-stores` is not deprecated yet. Its replacement, object
-storage for artifacts, is not part of this experiment yet.
+### External stores deprecation
+
+::: warning Deprecated
+`--enable-external-stores` and the `external_stores.plan_store` block in the
+server-side repo config are deprecated.
+:::
+
+- **Why:** [ADR 0005](/contributing/adr/0005-use-durable-storage-with-one-data-model.md)
+  keeps plans and their records in one data model. The legacy S3 plan store
+  keeps plan files outside that model, keyed by repository path.
+- **Replacement:** the `durable-storage` experiment with `storage.artifacts.type: s3`.
+  It stores plan archives in the bucket and records them in the database.
+- **Migration:** follow [Enable](#enable) with `storage.artifacts.type: s3`, then
+  remove `--enable-external-stores` and `external_stores`. Drain commands, start
+  with a fresh `data-dir`, and replan open PRs. Plans in the legacy plan store are
+  not imported. Use a different bucket or prefix from the legacy plan store.
+- **Shared deployments:** installations that combine external stores with Redis
+  to run several replicas move to `storage.database.type: postgres` with
+  `storage.artifacts.type: s3`; see [Redis deprecation](#redis-deprecation) and
+  [Supported topologies](#supported-topologies).
+- **Deprecated in:** the first release that includes this notice. From that
+  release, Atlantis logs a warning at startup when `--enable-external-stores` is set.
+- **Earliest removal:** no sooner than 2 minor releases and 60 days after durable
+  storage graduates. Removal is a separate reviewed PR.
 
 ### Behavior and limits
 
@@ -454,4 +502,4 @@ does not migrate state.
 - [ ] Test backup, upgrade, clean cutover, and rollback procedures for released schemas.
 - [ ] Review stable configuration and document remaining operational limits.
 
-Graduation, changing defaults, and removing BoltDB and Redis are separate reviewed changes. The experiment does not yet store artifacts in object storage and is not ready for production use. Track remaining work in [#7031](https://github.com/runatlantis/atlantis/issues/7031).
+Graduation, changing defaults, and removing BoltDB and Redis are separate reviewed changes. The experiment is not ready for production use. Track remaining work in [#7031](https://github.com/runatlantis/atlantis/issues/7031).

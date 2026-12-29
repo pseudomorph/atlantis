@@ -6,6 +6,7 @@ package server
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -16,6 +17,7 @@ const defaultLogRetention = 7 * 24 * time.Hour
 // StorageConfig is the structured storage section of the server config file.
 type StorageConfig struct {
 	Database  StorageDatabaseConfig  `mapstructure:"database"`
+	Artifacts StorageArtifactsConfig `mapstructure:"artifacts"`
 	Retention StorageRetentionConfig `mapstructure:"retention"`
 }
 
@@ -55,6 +57,53 @@ func (c StorageDatabaseConfig) ConnectionString() (string, error) {
 	return strings.TrimSpace(value), nil
 }
 
+// StorageArtifactsConfig selects where new plan archives are stored. The
+// database always holds their records.
+type StorageArtifactsConfig struct {
+	// Type is database (the default), directory, or s3.
+	Type string `mapstructure:"type"`
+	// Directory is an absolute path. Several servers must share it.
+	Directory string          `mapstructure:"directory"`
+	S3        StorageS3Config `mapstructure:"s3"`
+}
+
+// StorageS3Config selects an S3-compatible bucket. Credentials come from the
+// AWS SDK default chain.
+type StorageS3Config struct {
+	Bucket         string `mapstructure:"bucket"`
+	Region         string `mapstructure:"region"`
+	Prefix         string `mapstructure:"prefix"`
+	Endpoint       string `mapstructure:"endpoint"`
+	ForcePathStyle bool   `mapstructure:"force_path_style"`
+}
+
+func (c StorageArtifactsConfig) validate() error {
+	hasS3 := c.S3 != (StorageS3Config{})
+	switch c.Type {
+	case "", "database":
+		if c.Directory != "" || hasS3 {
+			return fmt.Errorf("storage.artifacts: database does not accept directory or s3 settings")
+		}
+	case "directory":
+		if hasS3 {
+			return fmt.Errorf("storage.artifacts: directory does not accept s3 settings")
+		}
+		if !filepath.IsAbs(c.Directory) {
+			return fmt.Errorf("storage.artifacts.directory must be an absolute path")
+		}
+	case "s3":
+		if c.Directory != "" {
+			return fmt.Errorf("storage.artifacts: s3 does not accept directory")
+		}
+		if c.S3.Bucket == "" || c.S3.Region == "" {
+			return fmt.Errorf("storage.artifacts.s3 requires bucket and region")
+		}
+	default:
+		return fmt.Errorf("storage.artifacts.type must be database, directory, or s3")
+	}
+	return nil
+}
+
 // StorageRetentionConfig sets how long finished records are kept.
 type StorageRetentionConfig struct {
 	// Logs is measured from PR closure, or completion for jobs without a PR.
@@ -75,6 +124,9 @@ func (c StorageConfig) Validate() error {
 		}
 	default:
 		return fmt.Errorf("storage.database.type must be sqlite or postgres")
+	}
+	if err := c.Artifacts.validate(); err != nil {
+		return err
 	}
 	_, err := c.LogRetention()
 	return err

@@ -30,7 +30,10 @@ job logs, execution claims and saved plans.
 
 `plan_artifacts` uses the producing job ID as its primary key. A unique index
 limits each project and pull to one pending ZIP. The plan and archive have
-separate checksums. Discovery reads only metadata from successful plan jobs.
+separate checksums. The ZIP is in `content`, or in the artifact store under
+`storage_key`; exactly one is set. Deleting a row leaves its stored archive
+for `artifacts.CleanupJob`, which deletes archives that `PlanStorageKeys` no
+longer returns. Discovery reads only metadata from successful plan jobs.
 Merge plans record the base parent for per-project `undiverged` checks.
 Writes and discards require the pull's execution claim. Policy check and apply jobs
 record the producer in `jobs.plan_job_id` when they start. This link survives

@@ -42,7 +42,9 @@ type durableE2E struct {
 	Store     *sqlstore.Store
 	Jobs      *jobs.Service
 	Execution *events.ExecutionCoordinator
-	closed    bool
+	// Archives, when set, holds plan archives outside the database.
+	Archives artifacts.Store
+	closed   bool
 	// restarted is set when setup reuses DataDir.
 	restarted bool
 }
@@ -251,6 +253,45 @@ func TestDurableStoragePlanSurvivesLostCheckout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With an artifact store, another server process restores the plan from the
+// store, and the archive of an applied plan becomes unused.
+func TestDurableStorageKeepsPlanArchivesInStore(t *testing.T) {
+	skipUnlessDurableE2E(t)
+	repoDir, headSHA := initializeRepo(t, "simple")
+	dir := t.TempDir()
+	archives := func() artifacts.Store {
+		store, err := artifacts.NewDirectory(dir)
+		Ok(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		return store
+	}
+	storage := &durableE2E{Archives: archives()}
+	first := startDurableServer(t, repoDir, headSHA, storage)
+	first.open(t, headSHA)
+	lastReplyContains(t, first, "Plan: 3 to add")
+	keys, err := storage.Store.PlanStorageKeys()
+	Ok(t, err)
+	Equals(t, 1, len(keys))
+	_, err = os.Stat(filepath.Join(dir, keys[0]))
+	Ok(t, err)
+	first.storage.stop(t)
+
+	restarted := startDurableServer(t, repoDir, headSHA, &durableE2E{DataDir: storage.DataDir, Archives: archives()})
+	restarted.comment(t, "atlantis apply")
+	lastReplyContains(t, restarted, "Apply complete!")
+	keys, err = restarted.storage.Store.PlanStorageKeys()
+	Ok(t, err)
+	Equals(t, 0, len(keys))
+	cleanup := &artifacts.CleanupJob{
+		Store: restarted.storage.Archives, Records: restarted.storage.Store,
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) }, Logger: logging.NewNoopLogger(t),
+	}
+	cleanup.Run()
+	entries, err := os.ReadDir(filepath.Join(dir, "plans"))
+	Ok(t, err)
+	Equals(t, 0, len(entries))
 }
 
 func TestDurableStorageApplyInitialization(t *testing.T) {

@@ -804,8 +804,19 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	if durableStore != nil {
 		// Steps use local files. Durable plans are saved around them.
 		planStore = &runtime.LocalPlanStore{}
-		durablePlans = &artifacts.PlanService{Records: durableStore}
+		archives, err := openArtifactStore(userConfig.Storage.Artifacts)
+		if err != nil {
+			return nil, err
+		}
+		durablePlans = &artifacts.PlanService{Records: durableStore, Store: archives}
+		if archives != nil {
+			scheduledExecutorService.AddJob(scheduled.JobDefinition{
+				Job:    &artifacts.CleanupJob{Store: archives, Records: durableStore, Now: time.Now, Logger: logger},
+				Period: 10 * time.Minute,
+			})
+		}
 	} else if userConfig.EnableExternalStores {
+		logger.Warn(externalStoresDeprecationWarning)
 		psCfg := globalCfg.ExternalStores.PlanStore
 		if psCfg.Type == "" {
 			return nil, fmt.Errorf("--enable-external-stores is set but no external_stores.plan_store.type is configured in the server-side repo config")
@@ -1509,6 +1520,25 @@ func runEvery(ctx context.Context, interval time.Duration, fn func()) {
 }
 
 // openDurableStore opens the configured durable-storage database.
+// openArtifactStore returns nil when plan archives stay in the database.
+func openArtifactStore(config StorageArtifactsConfig) (artifacts.Store, error) {
+	switch config.Type {
+	case "directory":
+		return artifacts.NewDirectory(config.Directory)
+	case "s3":
+		c := artifacts.S3Config{
+			Bucket: config.S3.Bucket, Region: config.S3.Region, Prefix: config.S3.Prefix,
+			Endpoint: config.S3.Endpoint, ForcePathStyle: config.S3.ForcePathStyle,
+		}
+		client, err := artifacts.NewS3Client(c)
+		if err != nil {
+			return nil, err
+		}
+		return artifacts.NewS3(client, c.Bucket, c.Prefix)
+	}
+	return nil, nil
+}
+
 func openDurableStore(config StorageDatabaseConfig, dataDir string) (*sqlstore.Store, error) {
 	if config.Type != "postgres" {
 		return sqlstore.OpenServer(dataDir)

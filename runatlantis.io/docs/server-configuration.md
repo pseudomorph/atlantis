@@ -96,6 +96,31 @@ advisory lock for the schema, so when several servers start together one
 migrates and the others wait. A second server that uses the same `data-dir`
 fails to start with an `already in use by another server` error.
 
+`storage.artifacts.type` selects where new
+[plan archives](experiments.md#plan-archive-storage) go. It accepts `database`
+(the default), `directory`, or `s3`.
+
+```yaml
+storage:
+  artifacts:
+    type: s3
+    s3:
+      bucket: atlantis-artifacts
+      region: us-east-1
+      prefix: prod
+```
+
+- `directory` requires `storage.artifacts.directory`, an absolute path that
+  Atlantis creates if it is missing. Keep it outside `data-dir/repos`. When
+  several servers share a database, they must all mount the same directory.
+- `s3` requires `s3.bucket` and `s3.region`. `s3.prefix` is optional.
+  `s3.endpoint` and `s3.force_path_style` select an S3-compatible service.
+  Credentials come from the AWS SDK default chain. Atlantis checks the bucket
+  at startup.
+
+Plan archives can contain secrets. Restrict access to the directory or bucket
+and encrypt it at rest.
+
 `storage.retention.logs` is a positive Go duration that defaults to `168h`. It
 counts from the PR's close cleanup, or from completion for API calls without a
 PR.
