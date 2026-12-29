@@ -25,13 +25,14 @@ type planArtifact struct {
 	PlanHash     string
 	ArchiveHash  string
 	Content      []byte
+	StorageKey   string
 }
 
 // SavePlanArtifact replaces the project's saved plan. Like status writes, it
 // requires the live execution claim.
 func (s *Store) SavePlanArtifact(p models.PullRequest, project models.Project, workspace string, saved artifacts.PlanArtifact) error {
-	if len(saved.Content) == 0 {
-		return errors.New("missing plan archive content")
+	if (len(saved.Content) == 0) == (saved.StorageKey == "") {
+		return errors.New("a saved plan needs archive content or a storage key, and not both")
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := s.guard(tx, p); err != nil {
@@ -57,6 +58,7 @@ func (s *Store) SavePlanArtifact(p models.PullRequest, project models.Project, w
 			Revision: p.HeadCommit, BaseBranch: p.BaseBranch, JobID: producer.ID,
 			BaseCommit: saved.BaseCommit, BuiltInPlan: saved.BuiltInPlan,
 			PlanHash: saved.PlanHash, ArchiveHash: saved.ArchiveHash, Content: saved.Content,
+			StorageKey: saved.StorageKey,
 		}
 		if err := tx.Where("pull_id = ? AND project_id = ?", row.ID, target.ID).Delete(&planArtifact{}).Error; err != nil {
 			return err
@@ -81,6 +83,7 @@ func (s *Store) PlanArtifact(p models.PullRequest, project models.Project, works
 		Directory: project.Path, ProjectName: project.ProjectName, Workspace: workspace,
 		Revision: row.Revision, BaseBranch: row.BaseBranch, BaseCommit: row.BaseCommit,
 		BuiltInPlan: row.BuiltInPlan, PlanHash: row.PlanHash, ArchiveHash: row.ArchiveHash, Content: row.Content,
+		StorageKey: row.StorageKey,
 	}, nil
 }
 
@@ -98,6 +101,13 @@ func (s *Store) PendingPlanArtifacts(repo models.Repo, number int, revision *mod
 	var plans []artifacts.PlanArtifact
 	err := query.Order("projects.workspace, projects.directory, projects.name").Scan(&plans).Error
 	return plans, err
+}
+
+// PlanStorageKeys lists the archives that saved plans keep in the artifact store.
+func (s *Store) PlanStorageKeys() ([]string, error) {
+	var keys []string
+	err := s.db.Model(&planArtifact{}).Where("storage_key <> ''").Pluck("storage_key", &keys).Error
+	return keys, err
 }
 
 // DiscardPlansForReplan discards unapplied plans and retains approvals for the next policy check.
