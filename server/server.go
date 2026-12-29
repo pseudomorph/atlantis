@@ -53,6 +53,7 @@ import (
 	"github.com/runatlantis/atlantis/server/controllers/websocket"
 	"github.com/runatlantis/atlantis/server/core/artifacts"
 	"github.com/runatlantis/atlantis/server/core/locking"
+	"github.com/runatlantis/atlantis/server/core/logs"
 	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/core/runtime/policy"
 	"github.com/runatlantis/atlantis/server/core/terraform"
@@ -131,6 +132,7 @@ type Server struct {
 	EnableProfilingAPI             bool
 	Experiments                    []string
 	database                       db.Database
+	jobService                     *jobs.Service
 }
 
 // Config holds config for server that isn't passed in by the user.
@@ -465,7 +467,12 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 
 	var projectCmdOutputHandler jobs.ProjectCommandOutputHandler
 
-	if userConfig.TFEToken != "" && !userConfig.TFELocalExecutionMode {
+	var durableOutput *jobs.DurableOutputHandler
+	if userConfig.Storage != nil {
+		// Job output is written to the database and read back from it.
+		durableOutput = &jobs.DurableOutputHandler{Logger: logger}
+		projectCmdOutputHandler = durableOutput
+	} else if userConfig.TFEToken != "" && !userConfig.TFELocalExecutionMode {
 		// When TFE is enabled and using remote execution mode log streaming is not necessary.
 		projectCmdOutputHandler = &jobs.NoopProjectOutputHandler{}
 	} else {
@@ -576,6 +583,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	durableStore, _ := database.(*sqlstore.Store)
 	var execution *events.ExecutionCoordinator
 	var jobService *jobs.Service
+	var jobLogs *logs.Service
 	if durableStore != nil {
 		// A previous server can leave Terraform children running.
 		if err := durableStore.MarkPreviousExecutionsUncertain(); err != nil {
@@ -583,7 +591,9 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 			return nil, err
 		}
 		execution = &events.ExecutionCoordinator{Store: durableStore}
-		jobService = &jobs.Service{Store: durableStore}
+		jobLogs = &logs.Service{Records: durableStore}
+		jobService = &jobs.Service{Store: durableStore, Logs: jobLogs}
+		durableOutput.Service = jobService
 		commitStatusUpdater.ClaimCheck = durableStore.CheckClaim
 	}
 	noOpLocker := locking.NewNoOpLocker()
@@ -613,6 +623,16 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		statsScope,
 		logger,
 	)
+	if durableStore != nil {
+		logRetention, err := userConfig.Storage.LogRetention()
+		if err != nil {
+			return nil, err
+		}
+		scheduledExecutorService.AddJob(scheduled.JobDefinition{
+			Job:    &logs.RetentionJob{Records: durableStore, Now: durableStore.Now, Retention: logRetention, Logger: logger},
+			Period: time.Minute,
+		})
+	}
 
 	// provide fresh tokens before clone from the GitHub Apps integration, proxy workingDir
 	if githubAppEnabled {
@@ -741,6 +761,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
 		PreWorkflowHookRunner: runtime.DefaultPreWorkflowHookRunner{
+			Jobs:          jobService,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -752,6 +773,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		WorkingDirLocker: workingDirLocker,
 		WorkingDir:       workingDir,
 		PostWorkflowHookRunner: runtime.DefaultPostWorkflowHookRunner{
+			Jobs:          jobService,
 			OutputHandler: projectCmdOutputHandler,
 		},
 		CommitStatusUpdater: commitStatusUpdater,
@@ -1292,6 +1314,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		EnableProfilingAPI:             userConfig.EnableProfilingAPI,
 		Experiments:                    slices.Clone(userConfig.Experiments),
 		database:                       database,
+		jobService:                     jobService,
 	}
 
 	validate := validator.New(validator.WithRequiredStructEnabled())
@@ -1456,7 +1479,12 @@ func (s *Server) closeDatabase(timeout time.Duration) error {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- s.database.Close()
+		// Flush buffered job output before the database closes.
+		var outputErr error
+		if s.jobService != nil {
+			outputErr = s.jobService.Close()
+		}
+		done <- errors.Join(outputErr, s.database.Close())
 	}()
 	select {
 	case err := <-done:

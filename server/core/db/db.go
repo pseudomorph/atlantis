@@ -110,6 +110,7 @@ type JobReader interface {
 
 type JobStore interface {
 	JobReader
+	OpenPullJobs() ([]models.JobSummary, error)
 	StartJob(models.Job) error
 	FinishJob(id, executionID, state, message string) error
 }

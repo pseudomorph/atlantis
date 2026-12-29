@@ -108,3 +108,44 @@ func TestUpgradeFromLocksAndStatus(t *testing.T) {
 	Ok(t, s.DeletePullStatus(p))
 	Ok(t, s.ReleaseClaim(p))
 }
+
+// A job recorded before version 4 has no journal. It reads as a job without
+// output, and jobs started after the upgrade journal theirs.
+func TestUpgradeFromPlanArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	p := upgradePull()
+	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	databaseAt(t, dir, 3, func(db *gorm.DB) {
+		writeLocksAndStatus(t, db, p, startedAt)
+		Ok(t, db.Exec(`INSERT INTO jobs(id, repository_id, pull_id, project_id, command, sub_command, arguments, steps, issuer, trigger, revision, state, error, private, started_at, finished_at, execution_id)
+			VALUES ('old-plan', 'repository', 'pull', 'project', 'plan', '', '[]', '[]', 'alice', 'comment', ?, 'succeeded', '', FALSE, ?, ?, 'old-execution')`, p.HeadCommit, databaseTime(startedAt), databaseTime(startedAt)).Error)
+	})
+
+	s, err := OpenServer(dir)
+	Ok(t, err)
+	defer s.Close()
+
+	stream, err := s.Log("old-plan")
+	Ok(t, err)
+	Assert(t, stream == nil, "old job gained a log stream: %+v", stream)
+	stream, data, err := s.ReadLogJournal("old-plan", 0, 10)
+	Ok(t, err)
+	Assert(t, stream == nil && data == nil, "old job returned log content")
+	Ok(t, s.DeleteExpiredLogs(startedAt.Add(24*time.Hour), time.Hour))
+	ErrContains(t, "FOREIGN KEY constraint failed", s.db.Create(&logStream{LogStream: models.LogStream{JobID: "missing"}}).Error)
+	rows, err := s.OpenPullJobs()
+	Ok(t, err)
+	Equals(t, 1, len(rows))
+
+	p = claimed(t, s, p)
+	consumer := claimJob(p, "apply")
+	consumer.Command = "apply"
+	Ok(t, s.StartJob(consumer))
+	Ok(t, s.AppendLogChunk(consumer.ID, []byte("applied")))
+	ErrContains(t, "CHECK constraint failed", s.db.Create(&logChunk{JobID: consumer.ID, StartOffset: 7, Content: []byte{}}).Error)
+	Ok(t, s.FinishJob(consumer.ID, consumer.Pull.ExecutionID(), "succeeded", ""))
+	stream, data, err = s.ReadLogJournal(consumer.ID, 0, 100)
+	Ok(t, err)
+	Assert(t, stream != nil && stream.SealedAt != nil, "consumer log was not sealed")
+	Equals(t, "applied", string(data))
+}

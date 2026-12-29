@@ -14,7 +14,7 @@ SQLite's clock has millisecond resolution.
 `OpenServer` holds a process lock before opening or migrating SQLite. Run one
 server on local or block-backed storage; network filesystems are unsupported.
 The store holds project locks, global command locks, pull request status, jobs,
-execution claims and saved plans.
+job logs, execution claims and saved plans.
 
 `plan_artifacts` uses the producing job ID as its primary key. A unique index
 limits each project and pull to one pending ZIP. The plan and archive have
@@ -23,6 +23,15 @@ Merge plans record the base parent for per-project `undiverged` checks.
 Writes and discards require the pull's execution claim. Policy check and apply jobs
 record the producer in `jobs.plan_job_id` when they start. This link survives
 archive replacement and deletion.
+
+Each job has one `job_logs` row and its output in `job_log_chunks`, addressed
+by byte offset. Appends require the job's live claim. `FinishJob` seals the log
+in the transaction that records the outcome. Startup and stopped-work recovery
+seal unfinished logs as interrupted. `ReadLogJournal` locks the `job_logs` row
+before it reads chunks, and retention updates that row before it deletes them,
+so a reader sees the complete journal or the deletion marker. Retention starts
+at `pulls.closed_at`, which close cleanup sets and the next claim clears. API
+logs age from completion or recovery. Workflow hook jobs have no project.
 
 Commands own persisted execution claims until completion, and lock, status and
 job writes require the live claim. Startup marks leftover claims uncertain,

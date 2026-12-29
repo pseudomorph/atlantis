@@ -4,15 +4,21 @@
 package jobs_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
+	"github.com/runatlantis/atlantis/server/core/db"
+	"github.com/runatlantis/atlantis/server/core/logs"
+	"github.com/runatlantis/atlantis/server/core/runtime"
 	"github.com/runatlantis/atlantis/server/core/sqlstore"
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/jobs"
+	"github.com/runatlantis/atlantis/server/logging"
 	. "github.com/runatlantis/atlantis/testing"
 )
 
@@ -30,7 +36,10 @@ func setupJob(t *testing.T) (*jobs.Service, command.ProjectContext) {
 		User: models.User{Username: "alice", Teams: []string{"platform"}}, CommentArgs: []string{"-target=module.network"}, Trigger: command.CommentTrigger,
 	}
 	Ok(t, store.AcquireClaim(ctx.Pull, execution.ID, "plan"))
-	return &jobs.Service{Store: store}, ctx
+	service := &jobs.Service{Store: store, Logs: &logs.Service{Records: store}}
+	// Stop log writers before the store closes.
+	t.Cleanup(func() { _ = service.Close() })
+	return service, ctx
 }
 
 func TestJobRecordsInvocation(t *testing.T) {
@@ -67,7 +76,7 @@ func TestWrongOwnerCannotCompleteJob(t *testing.T) {
 	job, err := service.Store.Job(ctx.JobID)
 	Ok(t, err)
 	Equals(t, "running", job.State)
-	Ok(t, (&jobs.Service{Store: service.Store}).Finish(ctx, command.ProjectCommandOutput{}))
+	Ok(t, service.Finish(ctx, command.ProjectCommandOutput{}))
 }
 
 func TestPersistedStepsExcludeInlineSecrets(t *testing.T) {
@@ -84,4 +93,117 @@ func TestPersistedStepsExcludeInlineSecrets(t *testing.T) {
 		Assert(t, !strings.Contains(stored.Steps, secret), "inline workflow secret persisted")
 	}
 	Ok(t, service.Finish(ctx, command.ProjectCommandOutput{}))
+}
+
+func TestLogChunksPersistDuringExecutionAndReplayOnce(t *testing.T) {
+	service, ctx := setupJob(t)
+	Ok(t, service.Begin(ctx))
+	Ok(t, service.AppendLog(ctx.JobID, "first"))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		data, err := service.Logs.ReadAll(ctx.JobID)
+		Ok(t, err)
+		if string(data) == "first\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("output was not persisted while job was running")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	job, err := service.Store.Job(ctx.JobID)
+	Ok(t, err)
+	Equals(t, "running", job.State)
+	handler := &jobs.DurableOutputHandler{Service: service}
+	receiver := make(chan string, 4)
+	go handler.Register(ctx.JobID, receiver)
+	Ok(t, service.AppendLog(ctx.JobID, "second"))
+	Ok(t, service.Finish(ctx, command.ProjectCommandOutput{}))
+	var lines []string
+	for {
+		select {
+		case line, open := <-receiver:
+			if !open {
+				Equals(t, []string{"first", "second"}, lines)
+				return
+			}
+			lines = append(lines, line)
+		case <-time.After(3 * time.Second):
+			t.Fatal("job replay did not complete")
+		}
+	}
+}
+
+type rejectedLogStore struct{ db.LogStore }
+
+func (rejectedLogStore) AppendLogChunk(string, []byte) error {
+	return fmt.Errorf("injected journal write failure")
+}
+
+func TestLogWriteFailurePreventsSuccessfulCompletion(t *testing.T) {
+	service, ctx := setupJob(t)
+	service.Logs.Records = rejectedLogStore{service.Logs.Records}
+	Ok(t, service.Begin(ctx))
+	Ok(t, service.AppendLog(ctx.JobID, "output"))
+	Assert(t, service.Finish(ctx, command.ProjectCommandOutput{}) != nil, "log failure allowed success")
+	job, err := service.Store.Job(ctx.JobID)
+	Ok(t, err)
+	Equals(t, "failed", job.State)
+}
+
+func TestShutdownPreservesLogFailuresUntilCompletion(t *testing.T) {
+	for _, failure := range []string{"flush", "late-output"} {
+		t.Run(failure, func(t *testing.T) {
+			service, ctx := setupJob(t)
+			Ok(t, service.Begin(ctx))
+			if failure == "flush" {
+				service.Logs.Records = rejectedLogStore{service.Logs.Records}
+				Ok(t, service.AppendLog(ctx.JobID, "output"))
+				Assert(t, service.Close() != nil, "shutdown ignored failed output flush")
+			} else {
+				Ok(t, service.Close())
+				Assert(t, service.AppendLog(ctx.JobID, "late output") != nil, "closed writer accepted output")
+			}
+			Assert(t, service.Complete(ctx.JobID, "") != nil, "lost output allowed success")
+			job, err := service.Store.Job(ctx.JobID)
+			Ok(t, err)
+			Equals(t, "failed", job.State)
+			Equals(t, "job output could not be persisted", job.Error)
+		})
+	}
+}
+
+func TestUnknownWriterCannotCompleteJob(t *testing.T) {
+	service, ctx := setupJob(t)
+	Ok(t, service.Store.StartJob(models.Job{ID: ctx.JobID, Kind: models.CommandJob, Pull: ctx.Pull, Project: models.NewProject(ctx.BaseRepo.FullName, ctx.RepoRelDir, ctx.ProjectName), Workspace: ctx.Workspace}))
+	Assert(t, service.Complete(ctx.JobID, "") != nil, "missing writer allowed completion")
+	job, err := service.Store.Job(ctx.JobID)
+	Ok(t, err)
+	Equals(t, "running", job.State)
+}
+
+func TestClosedServiceRejectsNewJobs(t *testing.T) {
+	service, ctx := setupJob(t)
+	Ok(t, service.Close())
+	Assert(t, service.Begin(ctx) != nil, "closed service started a writer")
+	job, err := service.Store.Job(ctx.JobID)
+	Ok(t, err)
+	Assert(t, job == nil, "closed service created a job")
+}
+
+func TestWorkflowHookRecordsJobAndOutput(t *testing.T) {
+	service, ctx := setupJob(t)
+	handler := &jobs.DurableOutputHandler{Service: service}
+	runner := runtime.DefaultPreWorkflowHookRunner{Jobs: service, OutputHandler: handler}
+	hook := models.WorkflowHookCommandContext{HookID: uuid.NewString(), HookStepName: "plan", Pull: ctx.Pull, BaseRepo: ctx.BaseRepo, RepoRelDir: ctx.RepoRelDir, Workspace: ctx.Workspace, Log: logging.NewNoopLogger(t)}
+	_, _, err := runner.Run(hook, "printf hook-output; exit 7", "sh", "-c", t.TempDir())
+	Assert(t, err != nil, "hook failure was ignored")
+	job, err := service.Store.Job(hook.HookID)
+	Ok(t, err)
+	Equals(t, models.WorkflowHookJob, job.Kind)
+	Equals(t, "failed", job.State)
+	Assert(t, !strings.Contains(job.Error, "hook-output"), "hook output was copied into the job record")
+	output, err := service.Logs.ReadAll(hook.HookID)
+	Ok(t, err)
+	Assert(t, strings.Contains(string(output), "hook-output"), "hook output was not journaled")
 }
