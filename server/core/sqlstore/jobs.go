@@ -55,7 +55,7 @@ func (s *Store) StartJob(want models.Job) error {
 				return err
 			}
 		}
-		row := job{Kind: want.Kind, ExecutionID: want.Pull.ExecutionID(), ID: want.ID, RepositoryID: p.RepositoryID, PullID: p.ID, ProjectID: projectID, Command: want.Command, SubCommand: want.SubCommand,
+		row := job{Kind: want.Kind, ExecutionID: want.Pull.ExecutionID(), ServerInstanceID: s.instance, ID: want.ID, RepositoryID: p.RepositoryID, PullID: p.ID, ProjectID: projectID, Command: want.Command, SubCommand: want.SubCommand,
 			Arguments: want.Arguments, Steps: want.Steps, Issuer: want.Issuer.Username, IssuerTeams: want.Issuer.Teams, Trigger: want.Trigger, Revision: want.Revision,
 			State: "running", Private: want.Private, StartedAt: startedAt}
 		if projectID != nil && (want.Command == "apply" || want.Command == "policy_check") {
@@ -125,7 +125,7 @@ func loadJob(tx *gorm.DB, row job) (models.Job, error) {
 		selectedProject = models.NewProject(p.BaseRepo.FullName, project.Directory, project.Name)
 		workspace = project.Workspace
 	}
-	return models.Job{Kind: row.Kind, ID: row.ID, ExecutionID: row.ExecutionID, Pull: p, Project: selectedProject, Workspace: workspace,
+	return models.Job{Kind: row.Kind, ID: row.ID, ExecutionID: row.ExecutionID, ServerInstance: row.ServerInstanceID, Pull: p, Project: selectedProject, Workspace: workspace,
 		Command: row.Command, SubCommand: row.SubCommand, Arguments: row.Arguments, Steps: row.Steps, Issuer: models.User{Username: row.Issuer, Teams: row.IssuerTeams},
 		Trigger: row.Trigger, Revision: row.Revision, State: row.State, Error: row.Error, Private: row.Private, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt}, nil
 }

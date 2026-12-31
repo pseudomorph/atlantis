@@ -230,8 +230,16 @@ of this experiment.
   completion while their execution claim remains held. Active-process interruption
   is deferred. After a crash, prior claims become uncertain and block new commands
   on the affected PR or API invocation. They never permit automatic Terraform
-  retries. There are no heartbeats or expiring leases in this single-instance
-  implementation.
+  retries.
+- Each server process gets a new instance ID. Claims record the instance that
+  holds them and jobs record the instance that ran them. The server refreshes a
+  heartbeat on claims with live work every 15 seconds, including while it drains
+  for shutdown. A sweep marks an active claim whose heartbeat is older than
+  2 minutes uncertain and closes its open logs as interrupted. An expired claim is
+  never transferred to another command; it needs the stopped-work recovery below.
+  With SQLite the process lock already makes every earlier claim uncertain at
+  startup, so the sweep only finds claims whose own refresh stopped. These
+  intervals are fixed and not configurable.
 - `atlantis cancel` skips pre- and post-workflow hooks so it can run while
   another command owns the checkout.
 - Close cleanup requires the PR's execution claim. If a command owns the claim,
@@ -269,8 +277,8 @@ Restrict `unlock` to operators who can verify that execution has stopped.
 When team authorization has no rules, any commenter otherwise allowed to run
 commands on the PR can attest. A wildcard grant can also give broad access.
 
-Recovery marks unfinished jobs interrupted and acquires recovery ownership in
-one transaction. The server logs the attesting actor. After the pre-workflow
+Recovery also works on a claim whose heartbeat expired. It marks unfinished
+jobs interrupted and acquires recovery ownership in one transaction. The server logs the attesting actor. After the pre-workflow
 hooks, unlock invalidates unapplied plan status, removes saved plan files and
 releases project reservations. This also discards plans when project locking is disabled.
 Job history and logs remain available. A failed recovery write rolls back, and uncertain

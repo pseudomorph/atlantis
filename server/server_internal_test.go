@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/runatlantis/atlantis/server/core/db"
 	"github.com/runatlantis/atlantis/server/core/db/mocks"
@@ -234,4 +235,16 @@ func TestServerUnlockRecoveryParserGate(t *testing.T) {
 			Equals(t, durable, strings.Contains(help.CommentResponse, "--confirm-stopped"))
 		})
 	}
+}
+
+func TestClaimHeartbeatRefreshesAndSweeps(t *testing.T) {
+	store, err := sqlstore.OpenServer(t.TempDir())
+	Ok(t, err)
+	defer store.Close()
+	pull := models.PullRequest{BaseRepo: models.Repo{FullName: "org/repo"}, Num: 1, State: models.OpenPullState}
+	pull.Execution = &models.Execution{ID: uuid.NewString()}
+	Ok(t, store.AcquireClaim(pull, pull.ExecutionID(), "plan"))
+	heartbeatClaims(store, logging.NewNoopLogger(t))
+	// A refreshed claim is live, so the sweep in the same round leaves it active.
+	Ok(t, store.CheckClaim(pull))
 }

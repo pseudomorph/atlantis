@@ -133,6 +133,8 @@ type Server struct {
 	Experiments                    []string
 	database                       db.Database
 	jobService                     *jobs.Service
+	// claimHeartbeat refreshes and sweeps durable execution claims.
+	claimHeartbeat func()
 }
 
 // Config holds config for server that isn't passed in by the user.
@@ -567,10 +569,13 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		}
 	case "durable":
 		logger.Warn("using experimental durable storage")
-		database, err = sqlstore.OpenServer(userConfig.DataDir)
+		var store *sqlstore.Store
+		store, err = sqlstore.OpenServer(userConfig.DataDir)
 		if err != nil {
 			return nil, err
 		}
+		logger.Info("durable storage server instance %q", store.InstanceID())
+		database = store
 	case "", "boltdb":
 		logger.Info("Utilizing BoltDB")
 		logger.Warn(boltDBDeprecationWarning)
@@ -583,6 +588,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	durableStore, _ := database.(*sqlstore.Store)
 	var execution *events.ExecutionCoordinator
 	var jobService *jobs.Service
+	var claimHeartbeat func()
 	var jobLogs *logs.Service
 	if durableStore != nil {
 		// A previous server can leave Terraform children running.
@@ -594,6 +600,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		jobLogs = &logs.Service{Records: durableStore}
 		jobService = &jobs.Service{Store: durableStore, Logs: jobLogs}
 		durableOutput.Service = jobService
+		claimHeartbeat = func() { heartbeatClaims(durableStore, logger) }
 		commitStatusUpdater.ClaimCheck = durableStore.CheckClaim
 	}
 	noOpLocker := locking.NewNoOpLocker()
@@ -1315,6 +1322,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		Experiments:                    slices.Clone(userConfig.Experiments),
 		database:                       database,
 		jobService:                     jobService,
+		claimHeartbeat:                 claimHeartbeat,
 	}
 
 	validate := validator.New(validator.WithRequiredStructEnabled())
@@ -1407,6 +1415,22 @@ func (s *Server) Start() error {
 
 	go s.ScheduledExecutorService.Run()
 
+	// The scheduled executor stops on the interrupt. Claim heartbeats run until
+	// draining commands finish, so their claims do not expire during shutdown.
+	stopHeartbeat := func() {}
+	if s.claimHeartbeat != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runEvery(ctx, sqlstore.ClaimHeartbeatInterval, s.claimHeartbeat)
+		}()
+		stopHeartbeat = func() {
+			cancel()
+			<-done
+		}
+	}
+
 	go func() {
 		s.ProjectCmdOutputHandler.Handle()
 	}()
@@ -1438,6 +1462,8 @@ func (s *Server) Start() error {
 		s.Logger.Err("%s", err.Error())
 	}
 
+	stopHeartbeat()
+
 	// Attempt to close the database
 	if err := s.closeDatabase(1 * time.Second); err != nil {
 		s.Logger.Err("while closing database: %v", err)
@@ -1449,6 +1475,37 @@ func (s *Server) Start() error {
 		return fmt.Errorf("while shutting down: %s", err)
 	}
 	return nil
+}
+
+// runEvery calls fn on each tick until ctx is cancelled.
+func runEvery(ctx context.Context, interval time.Duration, fn func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fn()
+		}
+	}
+}
+
+// heartbeatClaims refreshes the claims this server instance holds, then marks
+// claims whose heartbeat has expired uncertain. With SQLite the process lock
+// already made earlier claims uncertain at startup, so the sweep only finds
+// claims whose own refresh stopped.
+func heartbeatClaims(store *sqlstore.Store, logger logging.SimpleLogging) {
+	if _, err := store.RefreshClaimHeartbeats(); err != nil {
+		logger.Err("refreshing execution claim heartbeats: %v", err)
+	}
+	expired, err := store.ExpireClaims()
+	if err != nil {
+		logger.Err("sweeping expired execution claims: %v", err)
+	}
+	if expired > 0 {
+		logger.Warn("marked %d expired execution claims uncertain, verify stopped work and recover with unlock --confirm-stopped", expired)
+	}
 }
 
 // waitForDrain blocks until draining is complete.
